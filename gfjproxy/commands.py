@@ -77,7 +77,7 @@ COMMANDS = {}
 
 # Legacy commands removed from the proxy. Stop parsing at these markers so
 # obsolete control syntax is not forwarded as part of the model prompt.
-REMOVED_COMMANDS = {"prefill", "btrick", "think", "context", "status"}
+REMOVED_COMMANDS = {"context", "status"}
 
 
 def command(*, argspec: str = "", **kwargs):
