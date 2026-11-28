@@ -89,7 +89,7 @@ class Credentials:
         if (
             isinstance(expiry_date, bool)
             or not isinstance(expiry_date, (int, float))
-            or expiry_date <= 0
+            or expiry_date < 0
             # OAuth expiry is milliseconds since the Unix epoch. Values after
             # 2100 are not credible credentials and can overflow datetime APIs.
             or expiry_date > 4_102_444_800_000

@@ -75,6 +75,10 @@ class CommandExit(Exception):
 
 COMMANDS = {}
 
+# Legacy commands removed from the proxy. Stop parsing at these markers so
+# obsolete control syntax is not forwarded as part of the model prompt.
+REMOVED_COMMANDS = {"prefill", "btrick", "think", "context", "status"}
+
 
 def command(*, argspec: str = "", **kwargs):
     if argspec:
@@ -150,6 +154,13 @@ def fixturns(args, user, jai_req, response):
         f"Fix request turns {'enabled' if jai_req.use_fixturns else 'disabled'}"
         + (" (for this message only)." if args == "this" else ".")
     )
+
+
+@command(argspec=r"\d+")
+def max_tokens(args, user, jai_req, response):
+    """Set the output-token limit for this request."""
+    jai_req.max_tokens = int(args)
+    return response
 
 
 @command(argspec=r".+")
@@ -391,6 +402,11 @@ def parse_message(message: str) -> tuple[list[Command], str]:
     prev_token = ""
     for token in _tokenize(message):
         if not cmd_argcount:
+            if prev_token.startswith("//") and token.lower() in REMOVED_COMMANDS:
+                # Drop the command marker and ignore the obsolete command and
+                # everything after it, matching the legacy parser behaviour.
+                content.pop()
+                break
             if prev_token.startswith("//") and (cmd := COMMANDS.get(token.lower())):
                 cmd_argcount = cmd["argcount"]
                 commands.append(Command(token, func=cmd["func"]))
