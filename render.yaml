@@ -5,9 +5,9 @@ services:
     runtime: python
     region: oregon
     plan: free
-    buildCommand: uv sync --locked --no-dev
-    startCommand: uv run --no-sync gunicorn -b 0.0.0.0:${PORT} -k gevent -w 5 -t ${GFJPROXY_PROCESS_TIMEOUT} "gfjproxy.app:create_app()"
-    healthCheckPath: /health
+    buildCommand: uv lock --upgrade-package cryptography && uv sync --locked --no-dev
+    startCommand: uv run --no-sync gunicorn -b 0.0.0.0:${PORT} -k gevent -w ${GFJPROXY_GUNICORN_WORKERS:-2} -t ${GFJPROXY_PROCESS_TIMEOUT} "gfjproxy.app:create_app()"
+    healthCheckPath: /ready
     autoDeployTrigger: checksPass
     envVars:
       - key: GFJPROXY_ADMIN
@@ -23,6 +23,14 @@ services:
         sync: false
       - key: GFJPROXY_XUID_SECRET
         generateValue: true
+      - key: GFJPROXY_KEYRING_ENCRYPTION_KEYS
+        sync: false
+      - key: GFJPROXY_TRUSTED_PROXY_HOPS
+        value: 1
+      - key: GFJPROXY_GUNICORN_WORKERS
+        value: 2
+      - key: GFJPROXY_STATS_TOKEN
+        sync: false
       - key: GFJPROXY_PROCESS_TIMEOUT
         value: 600
       - key: PORT
@@ -35,5 +43,5 @@ services:
     name: GeminiForJanitors-redis
     region: oregon
     plan: free
-    maxmemoryPolicy: allkeys-lru
+    maxmemoryPolicy: noeviction
     ipAllowList: []

@@ -205,3 +205,20 @@ def test_reasoning_level_camel_case_alias_is_accepted():
     assert gemini_thinking_config(
         "gemini-4-argon", {"thinkingLevel": "medium"}
     ) == {"thinkingLevel": "MEDIUM"}
+
+
+def test_openrouter_thinking_toggle_preserves_reasoning_options():
+    from gfjproxy.providers.openai_compat import apply_openai_optional_params
+
+    payload = {}
+    apply_openai_optional_params(
+        payload,
+        {
+            "thinking": {"type": "enabled"},
+            "reasoning": {"effort": "medium", "exclude": False},
+            "reasoning_effort": "low",
+        },
+        provider="openrouter",
+    )
+    assert payload["reasoning"] == {"effort": "medium", "exclude": False}
+    assert "reasoning_effort" not in payload

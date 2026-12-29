@@ -4,6 +4,7 @@ import subprocess
 from datetime import UTC, datetime, timedelta
 from os import environ as _env
 from os.path import dirname as _dirname
+from urllib.parse import urlsplit
 
 ################################################################################
 
@@ -13,9 +14,9 @@ CWD = _dirname(__file__)
 
 def _fallback_env(*names) -> str | None:
     for name in names:
-        # Check that the environment variable is not None and not the empty string
-        if value := _env.get(name):
-            return value
+        value = _env.get(name)
+        if value is not None and value.strip():
+            return value.strip()
     return None
 
 
@@ -35,9 +36,9 @@ def _env_bool(name: str, default: bool = False) -> bool:
     if value is None:
         return default
     value = value.strip().lower()
-    if value in {"1", "true", "yes", "on"}:
+    if value in {"1", "true", "yes", "on", "y"}:
         return True
-    if value in {"0", "false", "no", "off", ""}:
+    if value in {"0", "false", "no", "off", "n", ""}:
         return False
     raise RuntimeError(f"{name} must be one of: 1/0, true/false, yes/no, on/off")
 
@@ -109,12 +110,8 @@ def _get_proxy_version() -> str:
 
 ################################################################################
 
-if _env.get("GFJPROXY_DEVELOPMENT"):
-    DEVELOPMENT = True
-    PRODUCTION = False
-else:
-    DEVELOPMENT = False
-    PRODUCTION = True
+DEVELOPMENT = _env_bool("GFJPROXY_DEVELOPMENT", False)
+PRODUCTION = not DEVELOPMENT
 
 ################################################################################
 
@@ -132,20 +129,25 @@ PROXY_BRANCH = _get_proxy_branch()
 
 PROXY_VERSION = _get_proxy_version()
 
+_raw_proxy_url = _fallback_env(
+    "GFJPROXY_EXTERNAL_URL",
+    "RENDER_EXTERNAL_URL",
+    "RAILWAY_PUBLIC_DOMAIN",
+)
+if _raw_proxy_url and "://" not in _raw_proxy_url:
+    _raw_proxy_url = "https://" + _raw_proxy_url
 PROXY_URL = (
-    _fallback_env(
-        "GFJPROXY_EXTERNAL_URL",
-        "RAILWAY_PUBLIC_DOMAIN",
-        "RENDER_EXTERNAL_URL",
-    )
-    or "https://geminiforjanitors.onrender.com"
+    _raw_proxy_url
+    or ("https://geminiforjanitors.onrender.com" if PRODUCTION else "http://127.0.0.1:5000")
 ).rstrip("/")
+if PRODUCTION and urlsplit(PROXY_URL).scheme != "https":
+    raise RuntimeError("Production GFJPROXY_EXTERNAL_URL must use HTTPS")
 
 COOLDOWN = _env.get("GFJPROXY_COOLDOWN", "0")
 
-BANDWIDTH_WARNING = int(
-    _env.get("GFJPROXY_BANDWIDTH_WARNING", "2560")
-)  # 2.5 GiB in MiB
+BANDWIDTH_WARNING = _env_int(
+    "GFJPROXY_BANDWIDTH_WARNING", 2560, minimum=0, maximum=1_000_000
+)  # MiB
 
 RENDER_API_KEY = _env.get("GFJPROXY_RENDER_API_KEY")
 
@@ -157,7 +159,7 @@ XUID_SECRET = _env.get("GFJPROXY_XUID_SECRET")
 
 # The generic proxy provider is a test-only feature because it can make outbound
 # requests to an administrator-selected endpoint. Keep it disabled by default.
-ENABLE_TEST_PROXY = _env_bool("GFJPROXY_ENABLE_TEST_PROXY", False)
+ENABLE_TEST_PROXY = DEVELOPMENT and _env_bool("GFJPROXY_ENABLE_TEST_PROXY", False)
 TEST_PROXY_ALLOWED_HOSTS = frozenset(
     host.strip().lower().rstrip(".")
     for host in _env.get("GFJPROXY_TEST_PROXY_ALLOWED_HOSTS", "").split(",")
@@ -179,7 +181,30 @@ KEYRING_MAX_REQUEST_BYTES = _env_int(
 )
 MAX_API_KEYS = _env_int("GFJPROXY_MAX_API_KEYS", 10, minimum=1, maximum=50)
 
-STATS_DURATION = int(_env.get("GFJPROXY_STATS_DURATION", "24"))
+STATS_DURATION = _env_int("GFJPROXY_STATS_DURATION", 24, minimum=1, maximum=168)
+
+# Request protection is enforced before JSON parsing and shared across workers
+# when Redis is configured.
+# JanitorAI may send traffic from a small pool of shared egress IPs. Keep the
+# coarse IP guard generous and apply the stricter quota to the stable API-key XUID.
+PROXY_RATE_LIMIT = _env_int("GFJPROXY_RATE_LIMIT", 3000, minimum=1, maximum=100000)
+PROXY_RATE_WINDOW = _env_int("GFJPROXY_RATE_WINDOW", 60, minimum=1, maximum=3600)
+PROXY_USER_RATE_LIMIT = _env_int("GFJPROXY_USER_RATE_LIMIT", 120, minimum=1, maximum=10000)
+PROXY_USER_RATE_WINDOW = _env_int("GFJPROXY_USER_RATE_WINDOW", 60, minimum=1, maximum=3600)
+KEYRING_RATE_LIMIT = _env_int("GFJPROXY_KEYRING_RATE_LIMIT", 6, minimum=1, maximum=1000)
+KEYRING_RATE_WINDOW = _env_int("GFJPROXY_KEYRING_RATE_WINDOW", 300, minimum=1, maximum=86400)
+MAX_ACTIVE_STREAMS = _env_int("GFJPROXY_MAX_ACTIVE_STREAMS", 32, minimum=1, maximum=1000)
+MAX_ACTIVE_KEYRING = _env_int("GFJPROXY_MAX_ACTIVE_KEYRING", 2, minimum=1, maximum=100)
+KEYRING_TTL_SECONDS = _env_int("GFJPROXY_KEYRING_TTL_SECONDS", 90 * 24 * 60 * 60, minimum=3600, maximum=365 * 24 * 60 * 60)
+TRUSTED_PROXY_HOPS = _env_int("GFJPROXY_TRUSTED_PROXY_HOPS", 0, minimum=0, maximum=5)
+GEMINI_DISABLE_SAFETY_FILTERS = _env_bool("GFJPROXY_GEMINI_DISABLE_SAFETY_FILTERS", False)
+GUNICORN_WORKERS = _env_int("GFJPROXY_GUNICORN_WORKERS", 2, minimum=1, maximum=16)
+
+KEYRING_ENCRYPTION_KEYS = tuple(
+    value.strip() for value in _env.get("GFJPROXY_KEYRING_ENCRYPTION_KEYS", "").split(",") if value.strip()
+)
+STATS_TOKEN = _env.get("GFJPROXY_STATS_TOKEN")
+PROXY_URL_CONFIGURED = bool(_fallback_env("GFJPROXY_EXTERNAL_URL", "RAILWAY_PUBLIC_DOMAIN", "RENDER_EXTERNAL_URL"))
 
 ################################################################################
 
@@ -187,14 +212,11 @@ STATS_DURATION = int(_env.get("GFJPROXY_STATS_DURATION", "24"))
 # forcefully reset a worker after taking too long to answer a request. When
 # deploying using gunicorn, make sure to provide a -t value larger than the one
 # in here, to prevent issues from arising at run-time.
-PROCESS_TIMEOUT: int = max(
-    int(_env.get("GFJPROXY_PROCESS_TIMEOUT", "300")) - 10,
-    60,
-)
+PROCESS_TIMEOUT: int = max(_env_int("GFJPROXY_PROCESS_TIMEOUT", 300, minimum=70, maximum=3600) - 10, 60)
 
 ################################################################################
 
-BANNER_VERSION = 37
+BANNER_VERSION = 38
 
 BANNER = rf"""***
 # **{PROXY_NAME}** ({PROXY_VERSION} {PROXY_BRANCH})
@@ -214,7 +236,7 @@ You can use multiple API keys and automatically switch between them. Send a mess
 
 You can use models from different companies: AMD Radeon Cloud, Cerebras, DeepSeek, Google, Nvidia NIM, OpenRouter, and Z.AI. Send a message with `//help providers` for more info.
 
-You can see proxy statistics and find out if there are more errors than usual. Open `{PROXY_URL}/stats` to find out.
+Proxy statistics are private operational data and are available only when the host administrator configures an access token.
 
 You should only see this banner if you are a new user or if there is an update. Send a message with `//banner` to see this banner again. Change your proxy URL to `{PROXY_URL}/quiet/` to disable it.
 
@@ -222,35 +244,16 @@ You should only see this banner if you are a new user or if there is an update. 
 
 ## **Notice**
 
-On **August 1, 2026**, Render will impose a 5 GB bandwidth limit on free instances, which will suspend all public URLs very quickly.
-Anyone with knowledge in Python programming can help porting and deploying the proxy to other clouds, such as Netlify, Vercel, or Railway.
+This proxy is hosted by volunteers. Availability, quotas, and provider policies may change without notice.
 Pull requests are welcome at `https://github.com/vu5eruz/GeminiForJanitors` for contributions.
 
 ***
 
 ## **Updates**
 
-## June 19, 2026
-
-● Notice: if you are using API keys that start with `AIza`, know that Google will reject them starting September 2026! You are advised to update all your keys to the new `AQ.` type!  See https://ai.google.dev/gemini-api/docs/api-key for more info.
-
-## July 28, 2026
-
-● The proxy has had an internal rework and the Gemini provider code was changed. Please report any issues to the Gemini Proxy Guide.
-
-● New command `//fixturns` is now available to help deal with "`requests ending with a model turn are not supported`" errors!
-
-## September 23, 2026
-
-● Removed legacy jailbreak/filter workarounds and per-command advanced-setting switches.
-
-● Generation settings supplied by JanitorAI are now forwarded directly when present.
-
-● Added `//roll` as a short alias for the existing dice command.
-
-## November 24, 2026
-
-● Added support for the versioned OpenAI-compatible `/v1/chat/completions` route.
+- Thinking / reasoning controls are normalized for supported provider APIs.
+- Common message roles and provider response metadata are preserved more carefully.
+- Security hardening now includes encrypted Gemini CLI credentials, request limits, and revocation support.
 
 ● Hardened request validation, keyring limits, and the optional test-proxy host allowlist.
 

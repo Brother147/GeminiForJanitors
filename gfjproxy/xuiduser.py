@@ -15,8 +15,10 @@ import redis.exceptions
 import redis.lock
 from colorama.ansi import Fore as _colorama_ansi_fore
 
-from ._globals import PROCESS_TIMEOUT
+from ._globals import KEYRING_TTL_SECONDS, PROCESS_TIMEOUT
+from .keyring_crypto import decrypt_keyring_value, encrypt_keyring_value
 from .utils import base64url_encode, utctimestamp
+from .xuid_secret import xuid_secret
 
 _color_palette = [
     # no black, it'd be unreadable on dark theme
@@ -148,7 +150,7 @@ class UserStorage:
         Returns None if the key is not present on the keyring."""
         raise NotImplementedError("UserStorage.keyring_get")
 
-    def keyring_put(self, key: str, data: str):
+    def keyring_put(self, key: str, data: str, *, ttl_seconds: int | None = None):
         """Puts raw data into the keyring, overwriting any old data."""
         raise NotImplementedError("UserStorage.keyring_put")
 
@@ -166,6 +168,7 @@ class LocalUserStorage(UserStorage):
         self._storage: dict[XUID, dict] = {}
         self._keyring: dict[str, str] = {}
         self._locks: dict[str, Lock] = {}
+        self._locks_guard = Lock()
 
     def active(self) -> bool:
         return True
@@ -197,18 +200,25 @@ class LocalUserStorage(UserStorage):
 
     def lock(self, xuid: XUID) -> bool:
         lockid = xuid.lockid()
-        if lockid not in self._locks:
-            self._locks[lockid] = Lock()
-        return self._locks[lockid].acquire(blocking=False)
+        with self._locks_guard:
+            lock = self._locks.get(lockid)
+            if lock is None:
+                lock = Lock()
+                self._locks[lockid] = lock
+            return lock.acquire(blocking=False)
 
     def unlock(self, xuid: XUID):
-        if lock := self._locks.pop(xuid.lockid(), None):
-            lock.release()
+        lockid = xuid.lockid()
+        with self._locks_guard:
+            lock = self._locks.get(lockid)
+            if lock is not None:
+                lock.release()
+                self._locks.pop(lockid, None)
 
     def keyring_get(self, key: str) -> str | None:
         return self._keyring.get(key)
 
-    def keyring_put(self, key: str, data: str):
+    def keyring_put(self, key: str, data: str, *, ttl_seconds: int | None = None):
         self._keyring[key] = data
 
     def keyring_rem(self, key: str):
@@ -227,6 +237,7 @@ class RedisUserStorage(UserStorage):
 
     def __init__(self, url: str = DEFAULT_URL, timeout: float = 30):
         self._locks: dict[str, redis.lock.Lock] = {}
+        self._locks_guard = Lock()
         self._client = redis.from_url(
             url, socket_timeout=timeout, socket_connect_timeout=timeout
         )
@@ -257,7 +268,11 @@ class RedisUserStorage(UserStorage):
 
     def put(self, xuid: XUID, data: dict) -> bool:
         xuid_in_storage = self._client.exists(repr(xuid))
-        self._client.set(repr(xuid), json.dumps(data))
+        self._client.set(
+            repr(xuid),
+            json.dumps(data),
+            ex=self.EXPIRY_TIME_IN_SECONDS,
+        )
         return bool(xuid_in_storage)
 
     def rem(self, xuid: XUID):
@@ -266,31 +281,90 @@ class RedisUserStorage(UserStorage):
 
     def lock(self, xuid: XUID) -> bool:
         lockid = xuid.lockid()
-        if lockid not in self._locks:
-            self._locks[lockid] = self._client.lock(
-                name=lockid,
-                timeout=PROCESS_TIMEOUT + 60,
-            )
-        return self._locks[lockid].acquire(blocking=False)
+        with self._locks_guard:
+            lock = self._locks.get(lockid)
+            if lock is None:
+                lock = self._client.lock(
+                    name=lockid,
+                    timeout=PROCESS_TIMEOUT + 60,
+                )
+                self._locks[lockid] = lock
+            return lock.acquire(blocking=False)
 
     def unlock(self, xuid: XUID):
-        if lock := self._locks.pop(xuid.lockid(), None):
+        lockid = xuid.lockid()
+        with self._locks_guard:
+            lock = self._locks.get(lockid)
+            if lock is None:
+                return
             try:
                 lock.release()
             except redis.exceptions.LockNotOwnedError:
                 pass
+            finally:
+                self._locks.pop(lockid, None)
+
+    @staticmethod
+    def _keyring_storage_key(key: str) -> str:
+        """HMAC proxy API keys before using them as Redis key names."""
+        opaque = digest(xuid_secret, key.encode("utf-8"), sha256).hex()
+        return f"keyring:v2:{opaque}"
 
     def keyring_get(self, key: str) -> str | None:
-        data = self._client.get(f"keyring:{key}")
-        if isinstance(data, bytes):
-            return data.decode("utf-8")
+        storage_key = self._keyring_storage_key(key)
+        data = self._client.get(storage_key)
+        if data is not None:
+            return decrypt_keyring_value(data)
 
-    def keyring_put(self, key: str, data: str):
-        self._client.set(f"keyring:{key}", data.encode("utf-8"))
+        # Lazy migration for pre-hardening Redis entries. The old layout exposed
+        # the proxy API key in the Redis key name and stored credential JSON in
+        # plaintext. On first successful lookup, encrypt it under the new HMAC
+        # key name and delete the legacy entry.
+        legacy_key = f"keyring:{key}"
+        legacy_data = self._client.get(legacy_key)
+        if legacy_data is None:
+            return None
+        if isinstance(legacy_data, bytes):
+            legacy_text = legacy_data.decode("utf-8")
+        elif isinstance(legacy_data, str):
+            legacy_text = legacy_data
+        else:
+            raise ValueError("Unsupported legacy Keyring entry type")
+        if legacy_text.startswith("enc:v1:"):
+            legacy_text = decrypt_keyring_value(legacy_text)
+        # Credential entries are JSON objects. The separate project-ID cache
+        # intentionally stores a plain string, so validate it independently.
+        if key.startswith("project:"):
+            if not legacy_text or len(legacy_text) > 4096:
+                raise ValueError("Invalid legacy Gemini CLI project cache entry")
+        else:
+            try:
+                import json
+
+                decoded = json.loads(legacy_text)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Invalid legacy Keyring entry; recreate this Gemini CLI key") from exc
+            if not isinstance(decoded, dict):
+                raise ValueError("Invalid legacy Keyring credentials; recreate this Gemini CLI key")
+        self.keyring_put(key, legacy_text)
+        self._client.delete(legacy_key)
+        return legacy_text
+
+    def keyring_put(self, key: str, data: str, *, ttl_seconds: int | None = None):
+        encrypted = encrypt_keyring_value(data)
+        expiry = KEYRING_TTL_SECONDS if ttl_seconds is None else ttl_seconds
+        if not isinstance(expiry, int) or not 60 <= expiry <= 365 * 24 * 60 * 60:
+            raise ValueError("Keyring TTL must be between 60 seconds and one year")
+        self._client.set(
+            self._keyring_storage_key(key), encrypted.encode("ascii"), ex=expiry
+        )
 
     def keyring_rem(self, key: str):
-        if self._client.delete(f"keyring:{key}") == 0:
-            raise KeyError(f"keyring:{key}")
+        hashed_key = self._keyring_storage_key(key)
+        legacy_key = f"keyring:{key}"
+        removed = self._client.delete(hashed_key, legacy_key)
+        if removed == 0:
+            raise KeyError(hashed_key)
 
 
 ################################################################################
@@ -314,7 +388,11 @@ class UserSettings:
 
         self._data["version"] = 1
 
-        self.valid = True
+        # Existing profiles were created after a previously successful provider
+        # interaction. New identities remain non-persistable until a provider
+        # confirms the key, preventing arbitrary Authorization strings from
+        # filling Redis with permanent records.
+        self.valid = self._exists
 
     @property
     def exists(self):

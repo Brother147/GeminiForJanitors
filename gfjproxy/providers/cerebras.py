@@ -7,11 +7,13 @@ from ..logging import xlog
 from ..models import JaiMessage, JaiResult, JaiResultMetadata, JaiResultTokenUsage
 from ..statistics import track_stats
 from ..streaming import openai_chat_completion
-from ..utils import safe_response_json
+from ..utils import redact_secret_text, safe_response_json
 from ..xuiduser import XUID
 from .openai_compat import (
     apply_openai_optional_params,
-    extract_text_content,
+    extract_openai_choice,
+    extract_openai_usage,
+    normalize_finish_reason,
     message_payloads,
 )
 
@@ -53,7 +55,7 @@ def cerebras_generate_content(
             # Preserve JanitorAI's historical setting mapping.
             cerebras_request["presence_penalty"] = value
 
-    apply_openai_optional_params(cerebras_request, settings)
+    apply_openai_optional_params(cerebras_request, settings, provider="cerebras")
 
     try:
         cerebras_result = openai_chat_completion(
@@ -81,7 +83,7 @@ def cerebras_generate_content(
             if error_message := error.get("message"):
                 message += f": {error_message}"
         else:
-            xlog(user, f"{message}: {e.response.text!r}")
+            xlog(user, f"{message} (HTTP {e.response.status_code}; response body omitted)")
 
         if e.response.is_client_error:
             track_stats("cerebras.failed.client")
@@ -90,9 +92,10 @@ def cerebras_generate_content(
         else:
             track_stats("cerebras.failed.unknown")
 
-        return JaiResult(e.response.status_code, message)
+        message = redact_secret_text(message, api_key)
+        return JaiResult(e.response.status_code, message, metadata=JaiResultMetadata(api_key_valid=False if e.response.status_code == 401 else None))
     except Exception as e:  # ruff: ignore[BLE001]
-        xlog(user, repr(e))
+        xlog(user, f"Provider request failed: {type(e).__name__}")
         track_stats("cerebras.failed.exception")
         return JaiResult(502, "Unhandled exception from Cerebras.")
 
@@ -101,24 +104,29 @@ def cerebras_generate_content(
         track_stats("cerebras.rejected")
         return JaiResult(502, "Invalid response from Cerebras.")
 
-    try:
-        text = extract_text_content(cerebras_result["choices"][0]["message"].get("content"))
-    except (KeyError, IndexError, TypeError):
-        text = ""
+    fields = extract_openai_choice(cerebras_result)
+    text = fields["text"]
+    metadata = JaiResultMetadata(api_key_valid=True)
+    if usage := extract_openai_usage(cerebras_result):
+        metadata.token_usage = JaiResultTokenUsage(**usage)
 
-    metadata = JaiResultMetadata()
-    if usage := cerebras_result.get("usage"):
-        metadata.token_usage = JaiResultTokenUsage(
-            prompt_tokens=usage.get("prompt_tokens"),
-            completion_tokens=usage.get("completion_tokens"),
-            total_tokens=usage.get("total_tokens"),
-        )
-
-    if not text:
-        # Rejection?
-        xlog(user, f"No result text: {cerebras_result!r}")
+    reasoning = fields["reasoning"]
+    reasoning_details = fields["reasoning_details"]
+    tool_calls = fields["tool_calls"]
+    finish_reason = normalize_finish_reason(fields["finish_reason"])
+    if not text and not tool_calls and not reasoning:
+        xlog(user, "Cerebras response had no visible content, reasoning, or tool calls")
         track_stats("cerebras.rejected")
         return JaiResult(502, "Response blocked/empty.", metadata=metadata)
 
     track_stats("cerebras.succeeded")
-    return JaiResult(200, text, metadata=metadata)
+    return JaiResult(
+        200,
+        text,
+        metadata=metadata,
+        reasoning=reasoning,
+        reasoning_details=reasoning_details,
+        tool_calls=tool_calls,
+        finish_reason=finish_reason,
+    )
+

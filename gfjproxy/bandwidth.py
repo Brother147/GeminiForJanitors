@@ -26,6 +26,13 @@ class BandwidthUsage:
         return self.total >= 0
 
 
+
+def _safe_render_json(response):
+    try:
+        return response.json()
+    except (ValueError, TypeError):
+        return {}
+
 def _query_bandwidth_usage() -> BandwidthUsage | None:
     if not RENDER_API_KEY or not RENDER_SERVICE_ID:
         total = perf_counter() - START_TIME
@@ -58,7 +65,7 @@ def _query_bandwidth_usage() -> BandwidthUsage | None:
             },
         )
     except httpx2.HTTPError as e:
-        xlog(None, f"Bandwidth: exception: {e}")
+        xlog(None, f"Bandwidth query failed: {type(e).__name__}")
         return None
 
     xlog(
@@ -68,7 +75,7 @@ def _query_bandwidth_usage() -> BandwidthUsage | None:
 
     if (
         response.status_code == 200
-        and isinstance((response_json := response.json()), list)
+        and isinstance((response_json := _safe_render_json(response)), list)
         and len(response_json) == 1
         and isinstance((usage := response_json[0]), dict)
         and usage.get("unit") == "mb"  # Render seems to always returns MiB
@@ -86,10 +93,14 @@ def _query_bandwidth_usage() -> BandwidthUsage | None:
 
 
 def _update_bandwidth_usage(client: redis.Redis, lock: redis.lock.Lock) -> None:
-    if result := _query_bandwidth_usage():
-        # Only update the cache if the query is successful, i.e result is positive
+    try:
+        result = _query_bandwidth_usage()
+        if result is None:
+            return
+        # Cache updates are best-effort; monitor failures must not leave a lock
+        # held or affect the primary chat request path.
         client.set(":bandwidth-cache", result.total)
-        client.set(":bandwidth-cache-fresh", "<3", ex=300)  # 5 minutes
+        client.set(":bandwidth-cache-fresh", "<3", ex=300)
 
         if 0 < BANDWIDTH_WARNING <= result.total:
             xlog(None, "Bandwidth: announcement set")
@@ -102,11 +113,15 @@ def _update_bandwidth_usage(client: redis.Redis, lock: redis.lock.Lock) -> None:
         else:
             xlog(None, "Bandwidth: announcement clear")
             storage.announcement = ""
-
-    try:
-        lock.release()
-    except redis.exceptions.LockNotOwnedError:
-        pass
+    except Exception as exc:  # noqa: BLE001 - monitoring is non-critical
+        xlog(None, f"Bandwidth update failed: {type(exc).__name__}")
+    finally:
+        try:
+            lock.release()
+        except redis.exceptions.LockNotOwnedError:
+            pass
+        except Exception as exc:  # noqa: BLE001
+            xlog(None, f"Bandwidth lock release failed: {type(exc).__name__}")
 
 
 def bandwidth_usage() -> BandwidthUsage:
@@ -116,19 +131,25 @@ def bandwidth_usage() -> BandwidthUsage:
     if client is None or (PRODUCTION and not RENDER_API_KEY):
         return BandwidthUsage()
 
-    if not client.get(":bandwidth-cache-fresh"):
-        lock = client.lock(
-            name=":bandwidth-cache-lock",
-            timeout=30,
-            thread_local=False,
-        )
-        if lock.acquire(blocking=False):
-            threading.Thread(
-                target=_update_bandwidth_usage,
-                args=(client, lock),
-                daemon=True,
-            ).start()
+    try:
+        if not client.get(":bandwidth-cache-fresh"):
+            lock = client.lock(
+                name=":bandwidth-cache-lock",
+                timeout=30,
+                thread_local=False,
+            )
+            if lock.acquire(blocking=False):
+                threading.Thread(
+                    target=_update_bandwidth_usage,
+                    args=(client, lock),
+                    daemon=True,
+                ).start()
 
-    if isinstance((cache := client.get(":bandwidth-cache")), bytes):
-        return BandwidthUsage(total=int(cache))
+        cache = client.get(":bandwidth-cache")
+        if isinstance(cache, bytes):
+            return BandwidthUsage(total=int(cache))
+        if isinstance(cache, str):
+            return BandwidthUsage(total=int(cache))
+    except Exception as exc:  # noqa: BLE001 - monitoring must not break requests
+        xlog(None, f"Bandwidth cache unavailable: {type(exc).__name__}")
     return BandwidthUsage()

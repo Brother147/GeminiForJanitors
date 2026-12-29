@@ -74,7 +74,6 @@ def _install_stream_handler(monkeypatch, stream):
     monkeypatch.setattr(proxy_module, "get_cooldown", lambda: 0)
     monkeypatch.setattr(proxy_module, "xlog", lambda *args, **kwargs: None)
     monkeypatch.setattr(proxy_module, "xlogtime", lambda *args, **kwargs: 0)
-    monkeypatch.setattr(proxy_module, "print_exception", lambda *args, **kwargs: None)
     monkeypatch.setattr(proxy_module, "xuid_secret", "test-secret")
 
 

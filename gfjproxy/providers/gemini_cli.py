@@ -1,4 +1,5 @@
 import json
+from hashlib import sha256
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from math import isfinite
@@ -18,8 +19,12 @@ from ..utils import base64url_decode, safe_response_json, utcfromtimestamp, utcn
 from ..xuiduser import XUID
 from .openai_compat import (
     gemini_parts,
+    gemini_conversation,
+    gemini_tool_config,
     gemini_thinking_config,
+    gemini_function_calls_to_openai,
     merge_extra_body,
+    normalize_finish_reason,
 )
 
 # https://github.com/google-gemini/gemini-cli/blob/17b37144a96da13bf7a0917411bc1d34142609d7/packages/core/src/code_assist/oauth2.ts#L72
@@ -195,6 +200,7 @@ def gemini_cli_refresh_credentials(
                 "refresh_token": credentials.refresh_token,
                 "grant_type": "refresh_token",
             },
+            timeout=15,
         )
         resp.raise_for_status()
         resp_json = resp.json()
@@ -215,14 +221,14 @@ def gemini_cli_refresh_credentials(
             if error_description := error.get("error_description"):
                 message += f": {error_description}"
 
-        xlog(user, f"{message}\n{e.response.text!r}")
+        xlog(user, f"{message} (upstream response body redacted)")
         return RefreshCredentialsResult.from_error((e.response.status_code, message))
     except httpx2.RequestError as e:
         message = f"Refresh credentials network error: {e}"
         xlog(user, message)
         return RefreshCredentialsResult.from_error((502, message))
     except Exception as e:  # ruff: ignore[BLE001]
-        xlog(user, f"Refresh credentials unexpected error: {e!r}")
+        xlog(user, f"Refresh credentials unexpected error: {type(e).__name__}")
         return RefreshCredentialsResult.from_error((500, "Unknown exception"))
 
     xlogtime(user, "Refreshed credentials!", ref_time)
@@ -262,6 +268,7 @@ def gemini_cli_load_project_id(
                     "pluginType": "GEMINI",
                 }
             },
+            timeout=15,
         )
         resp.raise_for_status()
         resp_json = resp.json()
@@ -269,14 +276,14 @@ def gemini_cli_load_project_id(
         return LoadProjectIdResult.from_error((504, "Google Cloud Code timed out"))
     except httpx2.HTTPStatusError as e:
         message = f"Load project id error: {e.response.status_code} {e.response.reason_phrase}"
-        xlog(user, f"{message}\n{e.response.text!r}")
+        xlog(user, f"{message} (upstream response body redacted)")
         return LoadProjectIdResult.from_error((e.response.status_code, message))
     except httpx2.RequestError as e:
         message = f"Load project id network error: {e}"
         xlog(user, message)
         return LoadProjectIdResult.from_error((502, message))
     except Exception as e:  # ruff: ignore[BLE001]
-        xlog(user, f"Load project id unexpected error: {e!r}")
+        xlog(user, f"Load project id unexpected error: {type(e).__name__}")
         return LoadProjectIdResult.from_error((500, "Unknown exception"))
 
     if not resp_json.get("currentTier"):
@@ -305,13 +312,10 @@ def gemini_cli_generate_content_ex(
 ) -> GenerateContentExResult:
     ref_time = xlogtime(user, "Gemini CLI generating")
 
-    contents = [
-        {
-            "role": "model" if message.role == "assistant" else "user",
-            "parts": gemini_parts(message.content),
-        }
-        for message in messages
-    ]
+    try:
+        contents, system_instruction = gemini_conversation(messages)
+    except ValueError as exc:
+        return GenerateContentExResult.from_error((400, str(exc), ""))
 
     # Passed and modified by reference
     generation_config = {}
@@ -326,8 +330,15 @@ def gemini_cli_generate_content_ex(
             "generationConfig": generation_config,
         },
     }
+    if system_instruction is not None:
+        gemini_cli_request["request"]["systemInstruction"] = system_instruction
 
     generation_settings = merge_extra_body(settings)
+    function_tools, tool_config = gemini_tool_config(generation_settings)
+    if function_tools:
+        gemini_cli_request["request"]["tools"] = function_tools
+    if tool_config:
+        gemini_cli_request["request"]["toolConfig"] = tool_config
     thinking_config = gemini_thinking_config(model, generation_settings)
     if thinking_config is not None:
         generation_config["thinkingConfig"] = thinking_config
@@ -398,7 +409,7 @@ def gemini_cli_generate_content_ex(
                 ):
                     extras = f"Verify your account: {validation_url.strip()}"
 
-        xlog(user, f"{message}\n{(error_json or e.response.text)!r}")
+        xlog(user, f"{message} (upstream response body redacted)")
         return GenerateContentExResult.from_error(
             (e.response.status_code, message, extras)
         )
@@ -407,7 +418,7 @@ def gemini_cli_generate_content_ex(
         xlog(user, message)
         return GenerateContentExResult.from_error((502, message, ""))
     except Exception as e:  # ruff: ignore[BLE001]
-        xlog(user, f"Gemini CLI generate unexpected error: {e!r}")
+        xlog(user, f"Gemini CLI generate unexpected error: {type(e).__name__}")
         return GenerateContentExResult.from_error((500, "Unknown exception", ""))
 
     xlogtime(user, "Gemini CLI generated!", ref_time)
@@ -427,7 +438,15 @@ def gemini_cli_generate_content(
     User paramater is only used for logging. Generation settings must all be passed inside the
     settings parameter."""
 
-    raw_credentials = storage.keyring_get(api_key)
+    try:
+        raw_credentials = storage.keyring_get(api_key)
+    except (ValueError, RuntimeError) as exc:
+        xlog(user, f"Stored Gemini CLI keyring entry is unavailable: {type(exc).__name__}")
+        return JaiResult(
+            400,
+            "Stored Gemini CLI credentials cannot be decrypted. Re-create this key in the Keyring.",
+            metadata=JaiResultMetadata(api_key_valid=False),
+        )
     if not raw_credentials:
         this_proxy_url = PROXY_URL.rstrip("/")
 
@@ -458,7 +477,7 @@ def gemini_cli_generate_content(
     try:
         credentials = Credentials.parse(json.loads(raw_credentials))
     except Exception as e:  # ruff: ignore[BLE001]
-        xlog(user, f"Exception while loading credentials from keyring: {e!r}")
+        xlog(user, f"Exception while parsing stored Gemini CLI credentials: {type(e).__name__}")
         track_stats("g_cli.failed.system.creds")
         return JaiResult(500, "Invalid/missing credentials in API key")
 
@@ -471,12 +490,22 @@ def gemini_cli_generate_content(
 
     storage.keyring_put(api_key, json.dumps(credentials.json()))
 
-    lpidr = gemini_cli_load_project_id(user, credentials)
-    if not lpidr.success:
-        error_code, error_message = lpidr.error
-        track_stats("g_cli.failed.system.load")
-        return JaiResult(error_code, error_message)
-    project_id = lpidr.value
+    project_cache_key = "project:" + sha256(api_key.encode("utf-8")).hexdigest()
+    try:
+        project_id = storage.keyring_get(project_cache_key)
+    except (ValueError, RuntimeError):
+        project_id = None
+    if not project_id:
+        lpidr = gemini_cli_load_project_id(user, credentials)
+        if not lpidr.success:
+            error_code, error_message = lpidr.error
+            track_stats("g_cli.failed.system.load")
+            return JaiResult(error_code, error_message)
+        project_id = lpidr.value
+        try:
+            storage.keyring_put(project_cache_key, project_id, ttl_seconds=6 * 60 * 60)
+        except Exception as exc:  # noqa: BLE001 - cache is an optimization
+            xlog(user, f"Gemini CLI project cache write failed: {type(exc).__name__}")
 
     gcexr = gemini_cli_generate_content_ex(
         user,
@@ -493,29 +522,34 @@ def gemini_cli_generate_content(
     if bool((settings or {}).get("stream", False)):
         stream = gcexr.value.get("_stream")
         if stream is not None:
-            track_stats("g_cli.succeeded")
             return JaiResult(200, "", stream=stream)
 
     result: dict[str, Any] = gcexr.value.get("response", {})
 
     text = ""
+    reasoning = ""
+    tool_calls = None
+    finish_reason = None
     extras = ""
-    metadata = JaiResultMetadata()
+    metadata = JaiResultMetadata(api_key_valid=True)
 
-    # lol
-    if (
-        result
-        and isinstance((candidates := result.get("candidates")), list)
-        and len(candidates) > 0
-        and isinstance((candidate := candidates[0]), dict)
-        and isinstance((content := candidate.get("content")), dict)
-        and isinstance((parts := content.get("parts")), list)
-        and len(parts) > 0
-        and isinstance((part := parts[0]), dict)
-        and isinstance((part_text := part.get("text")), str)
-    ):
-        # lmao even
-        text = part_text
+    candidates = result.get("candidates")
+    if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict):
+        candidate = candidates[0]
+        finish_reason = normalize_finish_reason(candidate.get("finishReason"))
+        content = candidate.get("content")
+        parts = content.get("parts", []) if isinstance(content, dict) else []
+        if isinstance(parts, list):
+            for part in parts:
+                if not isinstance(part, dict):
+                    continue
+                part_text = part.get("text")
+                if isinstance(part_text, str):
+                    if part.get("thought", False):
+                        reasoning += part_text
+                    else:
+                        text += part_text
+            tool_calls = gemini_function_calls_to_openai(parts)
 
     if isinstance((usage := result.get("usageMetadata")), dict):
         metadata.token_usage = JaiResultTokenUsage(
@@ -525,11 +559,14 @@ def gemini_cli_generate_content(
             total_tokens=usage.get("totalTokenCount"),
         )
 
-    if not text:
-        # Rejection?
-        xlog(user, f"No result text: {result!r}")
+    if not text and not tool_calls and not reasoning:
+        xlog(user, "Gemini CLI returned no visible text or tool call")
         track_stats("g_cli.rejected")
         return JaiResult(502, "Response blocked/empty.", metadata=metadata)
 
     track_stats("g_cli.succeeded")
-    return JaiResult(200, text, extras=extras, metadata=metadata)
+    return JaiResult(
+        200, text, extras=extras, metadata=metadata,
+        reasoning=reasoning or None, finish_reason=finish_reason,
+        tool_calls=tool_calls or None,
+    )

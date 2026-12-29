@@ -12,7 +12,7 @@ from gfjproxy.handlers import (
     handle_chat_message,
     handle_proxy_test,
 )
-from gfjproxy.models import JaiMessage, JaiRequest, JaiResult
+from gfjproxy.models import JaiMessage, JaiRequest, JaiResult, JaiResultMetadata
 from gfjproxy.utils import ResponseHelper
 from gfjproxy.xuiduser import XUID, LocalUserStorage, UserSettings
 
@@ -461,3 +461,12 @@ def test_generic_proxy_provider_is_disabled_by_default(monkeypatch):
 
     assert result.status == 403
     assert "disabled" in result.error.lower()
+
+
+def test_unverified_provider_result_does_not_mark_new_user_valid():
+    user = UserSettings(LocalUserStorage(), XUID("unverified", "test-secret"))
+    result = JaiResult(502, "provider unavailable", metadata=JaiResultMetadata())
+    if result.metadata.api_key_valid is not None:
+        user.valid = result.metadata.api_key_valid
+
+    assert user.valid is False

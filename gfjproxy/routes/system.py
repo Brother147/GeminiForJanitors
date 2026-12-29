@@ -1,3 +1,5 @@
+from hmac import compare_digest
+from pathlib import Path
 from time import perf_counter
 
 from flask import Blueprint, redirect, render_template, request, send_from_directory
@@ -9,6 +11,7 @@ from .._globals import (
     PROXY_NAME,
     PROXY_URL,
     PROXY_VERSION,
+    STATS_TOKEN,
 )
 from ..bandwidth import bandwidth_usage
 from ..cooldown import cooldown_policy, get_cooldown
@@ -42,45 +45,73 @@ def index():
 
 @system.route("/favicon.ico")
 def favicon():
-    return send_from_directory("static", "favicon.ico")
+    return send_from_directory(str(Path(system.root_path).parent / "static"), "favicon.ico")
+
+
+def _admin_authorized() -> bool:
+    if not STATS_TOKEN:
+        return False
+    scheme, separator, token = request.headers.get("Authorization", "").partition(" ")
+    return bool(separator and scheme.lower() == "bearer" and compare_digest(token, STATS_TOKEN))
+
+
+@system.route("/live")
+def live():
+    return {"status": "ok"}, 200
 
 
 @system.route("/health")
 @system.route("/healthz")
 def health():
+    # Keep platform healthchecks useful without exposing deployment details.
+    return {"status": "ok", "uptime_seconds": int(perf_counter() - START_TIME)}, 200
+
+
+@system.route("/ready")
+def ready():
+    try:
+        client = get_redis_client()
+        if client is not None:
+            client.ping()
+    except Exception:  # noqa: BLE001 - readiness must fail closed
+        return {"status": "not_ready"}, 503
+    return {"status": "ready"}, 200
+
+
+@system.route("/diagnostics")
+def diagnostics():
+    if not _admin_authorized():
+        return {"error": "Not found"}, 404
+
     keyspace = -1
-    if (client := get_redis_client()) and (keyspace_info := client.info("keyspace")):
-        assert isinstance(keyspace_info, dict)
-        keyspace = int(keyspace_info.get("db0", {}).get("keys", -1))
-
+    try:
+        if (client := get_redis_client()) and (keyspace_info := client.info("keyspace")):
+            assert isinstance(keyspace_info, dict)
+            keyspace = int(keyspace_info.get("db0", {}).get("keys", -1))
+    except Exception as exc:  # noqa: BLE001 - diagnostics should remain useful
+        xlog(None, f"Diagnostics Redis query failed: {type(exc).__name__}")
     usage = bandwidth_usage()
-
-    health = {
+    return {
         "admin": PROXY_ADMIN,
-        "bandwidth": usage.total,
+        "bandwidth_mib": usage.total,
         "branch": PROXY_BRANCH,
-        "bwarning": BANDWIDTH_WARNING,
-        "cooldown": get_cooldown(usage),
-        "cpolicy": str(cooldown_policy),
-        "keyspace": keyspace,
-        "uptime": int(perf_counter() - START_TIME),
+        "bandwidth_warning_mib": BANDWIDTH_WARNING,
+        "cooldown_seconds": get_cooldown(usage),
+        "cooldown_policy": str(cooldown_policy),
+        "redis_keyspace": keyspace,
+        "uptime_seconds": int(perf_counter() - START_TIME),
         "version": PROXY_VERSION,
-    }
-
-    if request.headers.get("accept", "").split(",")[0] == "text/html":
-        return render_template(
-            "health.html",
-            health=health,
-            title=f"Health - {PROXY_NAME}",
-            url=PROXY_URL,
-        )
-
-    # Return health data as JSON
-    return health, 200
+    }, 200
 
 
 @system.route("/stats")
 def stats():
+    # Aggregate traffic and provider usage are operational data, not public
+    # health information. Keep the endpoint hidden unless an admin token exists.
+    if not STATS_TOKEN:
+        return {"error": "Not found"}, 404
+    if not _admin_authorized():
+        return {"error": "Unauthorized"}, 401
     xlog(None, "Handling stats")
 
     timestamp = make_timestamp()

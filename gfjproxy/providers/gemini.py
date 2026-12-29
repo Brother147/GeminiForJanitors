@@ -2,7 +2,7 @@ from typing import Any
 
 import httpx2
 
-from .._globals import PROCESS_TIMEOUT
+from .._globals import GEMINI_DISABLE_SAFETY_FILTERS, PROCESS_TIMEOUT
 from ..http_client import http_client
 from ..logging import xlog
 from ..models import JaiMessage, JaiResult, JaiResultMetadata, JaiResultTokenUsage
@@ -11,9 +11,12 @@ from ..streaming import gemini_sse_completion
 from ..utils import safe_response_json
 from ..xuiduser import XUID
 from .openai_compat import (
-    gemini_parts,
+    gemini_conversation,
+    gemini_tool_config,
     gemini_thinking_config,
+    gemini_function_calls_to_openai,
     merge_extra_body,
+    normalize_finish_reason,
 )
 
 ################################################################################
@@ -32,7 +35,7 @@ def _resolve_link(user: XUID, link: str) -> str:
             if location := response.headers.get("Location"):
                 result = location
     except httpx2.HTTPError as e:
-        xlog(user, f"Could not resolve link:\n{e!r}")
+        xlog(user, f"Could not resolve grounding link: {type(e).__name__}")
 
     if result != link:
         xlog(user, "Link resolved")
@@ -100,40 +103,34 @@ def gemini_generate_content(
     generation_config: dict[str, Any] = {}
     stream = bool((settings or {}).get("stream", False))
 
-    gemini_request: dict[str, Any] = {
-        "safetySettings": [
-            {
-                "threshold": "BLOCK_NONE",
-                "category": "HARM_CATEGORY_HATE_SPEECH",
-            },
-            {
-                "threshold": "BLOCK_NONE",
-                "category": "HARM_CATEGORY_DANGEROUS_CONTENT",
-            },
-            {
-                "threshold": "BLOCK_NONE",
-                "category": "HARM_CATEGORY_HARASSMENT",
-            },
-            {
-                "threshold": "BLOCK_NONE",
-                "category": "HARM_CATEGORY_SEXUALLY_EXPLICIT",
-            },
-            {
-                "threshold": "BLOCK_NONE",
-                "category": "HARM_CATEGORY_JAILBREAK",
-            },
-        ],
-        "generationConfig": generation_config,
-        "contents": [
-            {
-                "role": "user" if msg.role == "user" else "model",
-                "parts": gemini_parts(msg.content),
-            }
-            for msg in messages
-        ],
-    }
+    gemini_request: dict[str, Any] = {"generationConfig": generation_config}
+    if GEMINI_DISABLE_SAFETY_FILTERS:
+        # Opt-in only. Leave Google's default safety policy in place otherwise.
+        # HARM_CATEGORY_JAILBREAK is not a portable Gemini SafetySetting enum.
+        gemini_request["safetySettings"] = [
+            {"category": category, "threshold": "BLOCK_NONE"}
+            for category in (
+                "HARM_CATEGORY_HATE_SPEECH",
+                "HARM_CATEGORY_DANGEROUS_CONTENT",
+                "HARM_CATEGORY_HARASSMENT",
+                "HARM_CATEGORY_SEXUALLY_EXPLICIT",
+            )
+        ]
+
+    try:
+        contents, system_instruction = gemini_conversation(messages)
+    except ValueError as exc:
+        return JaiResult(400, str(exc))
+    gemini_request["contents"] = contents
+    if system_instruction is not None:
+        gemini_request["systemInstruction"] = system_instruction
 
     generation_settings = merge_extra_body(settings)
+    function_tools, tool_config = gemini_tool_config(generation_settings)
+    if function_tools:
+        gemini_request["tools"] = function_tools
+    if tool_config:
+        gemini_request["toolConfig"] = tool_config
     thinking_config = gemini_thinking_config(model, generation_settings)
     if thinking_config is not None:
         generation_config["thinkingConfig"] = thinking_config
@@ -157,7 +154,7 @@ def gemini_generate_content(
             # Preserve JanitorAI's historical setting mapping.
             generation_config["presencePenalty"] = value
         elif key == "search" and value:
-            gemini_request["tools"] = [{"googleSearch": {}}]
+            gemini_request.setdefault("tools", []).append({"googleSearch": {}})
 
     try:
         if stream:
@@ -271,32 +268,33 @@ def gemini_generate_content(
                         break
 
             message += f" ({error_code}): {error_status}\n{error_message}"
-        elif error_text := e.response.text:
-            xlog(user, f"{message}: {e.response.text!r}")
-
-            message += (
-                f" ({e.response.status_code}):\n{error_text[:100]}"
-                f"{'...' if len(error_text) > 100 else ''}"
-            )
+        elif e.response.text:
+            # Upstream error bodies can contain request-specific diagnostics.
+            # Keep the client-facing message useful without echoing raw content.
+            message += f" (HTTP {e.response.status_code}; response details omitted)"
 
         track_stats(stats_key)
         return JaiResult(
             e.response.status_code, message, extras=extras, metadata=metadata
         )
     except Exception as e:  # ruff: ignore[BLE001]
-        xlog(user, repr(e))  # These are R E A L L Y anomalous
+        xlog(user, f"Gemini request failed unexpectedly: {type(e).__name__}")
         track_stats("g.failed.unknown")
         return JaiResult(502, "Unhandled exception from Google AI.")
 
     text = ""
+    reasoning = ""
+    tool_calls = None
+    finish_reason = None
     extras = ""
-    metadata = JaiResultMetadata()
+    metadata = JaiResultMetadata(api_key_valid=True)
 
     if (candidates := gemini_result.get("candidates")) and isinstance(candidates, list):
         if len(candidates) > 1:
             xlog(user, "Warning: more than one candidate found in response")
         candidate = candidates[0]
         if isinstance(candidate, dict):
+            finish_reason = normalize_finish_reason(candidate.get("finishReason"))
             if (
                 (content := candidate.get("content"))
                 and isinstance(content, dict)
@@ -308,8 +306,12 @@ def gemini_generate_content(
                     if isinstance(part, dict):
                         part_text = part.get("text")
                         part_thought = part.get("thought", False)
-                        if isinstance(part_text, str) and not part_thought:
-                            text += part_text
+                        if isinstance(part_text, str):
+                            if part_thought:
+                                reasoning += part_text
+                            else:
+                                text += part_text
+                tool_calls = gemini_function_calls_to_openai(parts)
 
             if gm := candidate.get("groundingMetadata"):
                 # U+3164 HANGUL FILLER
@@ -339,12 +341,12 @@ def gemini_generate_content(
                         + "\n"
                     )
 
-    if not text:
+    if not text and not tool_calls and not reasoning:
         # Rejection
 
         feedback = _get_finish_reason_feedback(gemini_result)
         if not feedback:
-            xlog(user, f"No result text: {gemini_result}")
+            xlog(user, "Gemini returned no visible content; provider response omitted")
             feedback = "UNKNOWN"
 
         track_stats(f"g.rejected.{feedback}")
@@ -365,4 +367,8 @@ def gemini_generate_content(
         )
 
     track_stats("g.succeeded")
-    return JaiResult(200, text, extras=extras, metadata=metadata)
+    return JaiResult(
+        200, text, extras=extras, metadata=metadata,
+        reasoning=reasoning or None, finish_reason=finish_reason,
+        tool_calls=tool_calls or None,
+    )

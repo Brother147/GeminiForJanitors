@@ -7,11 +7,13 @@ from ..logging import xlog
 from ..models import JaiMessage, JaiResult, JaiResultMetadata, JaiResultTokenUsage
 from ..statistics import track_stats
 from ..streaming import openai_chat_completion
-from ..utils import safe_response_json
+from ..utils import redact_secret_text, safe_response_json
 from ..xuiduser import XUID
 from .openai_compat import (
     apply_openai_optional_params,
-    extract_text_content,
+    extract_openai_choice,
+    extract_openai_usage,
+    normalize_finish_reason,
     message_payloads,
 )
 
@@ -75,7 +77,7 @@ def nvidia_generate_content(
             # Preserve JanitorAI's historical setting mapping.
             nvidia_request["presence_penalty"] = value
 
-    apply_openai_optional_params(nvidia_request, settings)
+    apply_openai_optional_params(nvidia_request, settings, provider="nvidia")
 
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -101,7 +103,7 @@ def nvidia_generate_content(
         content_type: str | None
         if content_type := e.response.headers.get("content-type"):
             if content_type.startswith("text/plain"):
-                message += f": {e.response.text}"
+                message += " (upstream response details omitted)"
             elif content_type.startswith("application/json"):
                 response_json = safe_response_json(e.response)
                 if isinstance(response_json, dict) and isinstance(
@@ -110,15 +112,15 @@ def nvidia_generate_content(
                     if error_code := error.get("code"):
                         message += f" ({error_code})"
                     if error_message := error.get("message"):
-                        message += f": {_simplify_error_message(error_message)}"
+                        message += f": {_simplify_error_message(str(error_message))[:2000]}"
             elif content_type.startswith("application/problem+json"):
                 response_json = safe_response_json(e.response)
                 if isinstance(response_json, dict) and (title := response_json.get("title")):
-                    message += f" ({title})"
+                    message += f" ({str(title)[:256]})"
                 if detail := response_json.get("detail"):
-                    message += f": {detail}"
+                    message += f": {str(detail)[:2000]}"
             else:
-                xlog(user, f"{message}: {e.response.text!r}")
+                xlog(user, f"{message} (HTTP {e.response.status_code}; response body omitted)")
         if e.response.is_client_error:
             track_stats("nvidia.failed.client")
         elif e.response.is_server_error:
@@ -126,9 +128,11 @@ def nvidia_generate_content(
         else:
             track_stats("nvidia.failed.unknown")
 
-        return JaiResult(e.response.status_code, message, extras=extras)
+        message = redact_secret_text(message, api_key)
+        extras = redact_secret_text(extras, api_key) if extras else ""
+        return JaiResult(e.response.status_code, message, extras=extras, metadata=JaiResultMetadata(api_key_valid=False if e.response.status_code == 401 else None))
     except Exception as e:  # ruff: ignore[BLE001]
-        xlog(user, repr(e))
+        xlog(user, f"Provider request failed: {type(e).__name__}")
         track_stats("nvidia.failed.exception")
         return JaiResult(502, "Unhandled exception from Nvidia NIM.")
 
@@ -137,24 +141,29 @@ def nvidia_generate_content(
         track_stats("nvidia.rejected")
         return JaiResult(502, "Invalid response from Nvidia NIM.")
 
-    try:
-        text = extract_text_content(nvidia_result["choices"][0]["message"].get("content"))
-    except (KeyError, IndexError, TypeError):
-        text = ""
+    fields = extract_openai_choice(nvidia_result)
+    text = fields["text"]
+    metadata = JaiResultMetadata(api_key_valid=True)
+    if usage := extract_openai_usage(nvidia_result):
+        metadata.token_usage = JaiResultTokenUsage(**usage)
 
-    metadata = JaiResultMetadata()
-    if usage := nvidia_result.get("usage"):
-        metadata.token_usage = JaiResultTokenUsage(
-            prompt_tokens=usage.get("prompt_tokens"),
-            completion_tokens=usage.get("completion_tokens"),
-            total_tokens=usage.get("total_tokens"),
-        )
-
-    if not text:
-        # Rejection?
-        xlog(user, f"No result text: {nvidia_result!r}")
+    reasoning = fields["reasoning"]
+    reasoning_details = fields["reasoning_details"]
+    tool_calls = fields["tool_calls"]
+    finish_reason = normalize_finish_reason(fields["finish_reason"])
+    if not text and not tool_calls and not reasoning:
+        xlog(user, "Nvidia NIM response had no visible content, reasoning, or tool calls")
         track_stats("nvidia.rejected")
         return JaiResult(502, "Response blocked/empty.", metadata=metadata)
 
     track_stats("nvidia.succeeded")
-    return JaiResult(200, text, metadata=metadata)
+    return JaiResult(
+        200,
+        text,
+        metadata=metadata,
+        reasoning=reasoning,
+        reasoning_details=reasoning_details,
+        tool_calls=tool_calls,
+        finish_reason=finish_reason,
+    )
+

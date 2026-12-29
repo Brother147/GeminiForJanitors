@@ -15,6 +15,7 @@ from ..http_client import http_client
 from ..logging import xlog
 from ..models import JaiMessage, JaiResult
 from ..streaming import openai_chat_completion
+from ..utils import redact_secret_text
 from ..xuiduser import XUID
 from .openai_compat import apply_openai_optional_params, message_payloads
 
@@ -150,9 +151,9 @@ def proxy_generate_content(
     except httpx2.TimeoutException:
         return JaiResult(504, "Gateway Timeout")
     except httpx2.HTTPStatusError as e:
-        return JaiResult(e.response.status_code, e.response.text)
+        return JaiResult(e.response.status_code, redact_secret_text(e.response.text, api_key))
     except Exception as e:  # ruff: ignore[BLE001]
-        xlog(user, repr(e))
+        xlog(user, f"Test proxy request failed: {type(e).__name__}")
         return JaiResult(502, "Unhandled exception from proxy.")
 
-    return JaiResult(proxy_response.status_code, proxy_response.text)
+    return JaiResult(proxy_response.status_code, redact_secret_text(proxy_response.text, api_key))

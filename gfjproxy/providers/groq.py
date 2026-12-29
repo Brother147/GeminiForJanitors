@@ -7,10 +7,13 @@ from ..logging import xlog
 from ..models import JaiMessage, JaiResult, JaiResultMetadata, JaiResultTokenUsage
 from ..statistics import track_stats
 from ..streaming import openai_chat_completion
+from ..utils import redact_secret_text
 from ..xuiduser import XUID
 from .openai_compat import (
     apply_openai_optional_params,
-    extract_text_content,
+    extract_openai_choice,
+    extract_openai_usage,
+    normalize_finish_reason,
     message_payloads,
 )
 
@@ -55,7 +58,7 @@ def groq_generate_content(
             # behavior on Groq models.
             continue
 
-    apply_openai_optional_params(groq_request, settings)
+    apply_openai_optional_params(groq_request, settings, provider="groq")
 
     headers = {
         "Authorization": f"Bearer {api_key.removeprefix('groq/').strip()}",
@@ -95,8 +98,8 @@ def groq_generate_content(
             if error_type := error.get("type"):
                 extras = f"Groq error type: {error_type}"
         else:
-            xlog(user, f"{message}: {e.response.text!r}")
-            extras = e.response.text
+            xlog(user, f"{message} (HTTP {e.response.status_code}; response body omitted)")
+            extras = "Upstream response details omitted."
 
         if e.response.is_client_error:
             track_stats("groq.failed.client")
@@ -105,9 +108,11 @@ def groq_generate_content(
         else:
             track_stats("groq.failed.unknown")
 
-        return JaiResult(e.response.status_code, message, extras=extras)
+        message = redact_secret_text(message, api_key)
+        extras = redact_secret_text(extras, api_key) if extras else ""
+        return JaiResult(e.response.status_code, message, extras=extras, metadata=JaiResultMetadata(api_key_valid=False if e.response.status_code == 401 else None))
     except Exception as e:  # ruff: ignore[BLE001]
-        xlog(user, repr(e))
+        xlog(user, f"Provider request failed: {type(e).__name__}")
         track_stats("groq.failed.exception")
         return JaiResult(502, "Unhandled exception from Groq.")
 
@@ -116,26 +121,29 @@ def groq_generate_content(
         track_stats("groq.rejected")
         return JaiResult(502, "Invalid response from Groq.")
 
-    try:
-        text = extract_text_content(groq_result["choices"][0]["message"].get("content"))
-    except (KeyError, IndexError, TypeError):
-        text = ""
+    fields = extract_openai_choice(groq_result)
+    text = fields["text"]
+    metadata = JaiResultMetadata(api_key_valid=True)
+    if usage := extract_openai_usage(groq_result):
+        metadata.token_usage = JaiResultTokenUsage(**usage)
 
-    metadata = JaiResultMetadata()
-    if usage := groq_result.get("usage"):
-        metadata.token_usage = JaiResultTokenUsage(
-            prompt_tokens=usage.get("prompt_tokens"),
-            completion_tokens=usage.get("completion_tokens"),
-            reasoning_tokens=usage.get("completion_tokens_details", {}).get(
-                "reasoning_tokens"
-            ),
-            total_tokens=usage.get("total_tokens"),
-        )
-
-    if not text:
-        xlog(user, f"No result text: {groq_result!r}")
+    reasoning = fields["reasoning"]
+    reasoning_details = fields["reasoning_details"]
+    tool_calls = fields["tool_calls"]
+    finish_reason = normalize_finish_reason(fields["finish_reason"])
+    if not text and not tool_calls and not reasoning:
+        xlog(user, "Groq response had no visible content, reasoning, or tool calls")
         track_stats("groq.rejected")
         return JaiResult(502, "Response blocked/empty.", metadata=metadata)
 
     track_stats("groq.succeeded")
-    return JaiResult(200, text, metadata=metadata)
+    return JaiResult(
+        200,
+        text,
+        metadata=metadata,
+        reasoning=reasoning,
+        reasoning_details=reasoning_details,
+        tool_calls=tool_calls,
+        finish_reason=finish_reason,
+    )
+

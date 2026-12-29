@@ -3,32 +3,14 @@ from flask import Flask
 import gfjproxy.routes.keyring as keyring_module
 
 
-class _BusySlots:
-    def acquire(self, blocking=False):
-        assert blocking is False
-        return False
-
-    def release(self):
-        raise AssertionError("a slot that was not acquired must not be released")
-
-
-class _TrackingSlots:
-    def __init__(self):
-        self.acquired = 0
-        self.released = 0
-
-    def acquire(self, blocking=False):
-        assert blocking is False
-        self.acquired += 1
-        return True
-
-    def release(self):
-        self.released += 1
+def _allow_keyring_request(monkeypatch):
+    monkeypatch.setattr(keyring_module, "allow_request", lambda *args: (True, 0))
 
 
 def test_keyring_busy_rejects_before_reading_request_body(monkeypatch):
     app = Flask(__name__)
-    monkeypatch.setattr(keyring_module, "_KEYRING_SLOTS", _BusySlots())
+    _allow_keyring_request(monkeypatch)
+    monkeypatch.setattr(keyring_module, "acquire_capacity_slot", lambda *args: None)
 
     with app.test_request_context(
         "/keyring/api", method="POST", data=b"{}", content_type="application/json"
@@ -45,10 +27,15 @@ def test_keyring_busy_rejects_before_reading_request_body(monkeypatch):
     assert result["error"] == "Keyring is busy. Please retry shortly."
 
 
-def test_keyring_releases_slot_after_oversized_request(monkeypatch):
+def test_keyring_releases_capacity_after_oversized_request(monkeypatch):
     app = Flask(__name__)
-    slots = _TrackingSlots()
-    monkeypatch.setattr(keyring_module, "_KEYRING_SLOTS", slots)
+    released = []
+    _allow_keyring_request(monkeypatch)
+    monkeypatch.setattr(
+        keyring_module,
+        "acquire_capacity_slot",
+        lambda *args: lambda: released.append(True),
+    )
     body = b"x" * (keyring_module.KEYRING_MAX_REQUEST_BYTES + 1)
 
     with app.test_request_context(
@@ -58,5 +45,72 @@ def test_keyring_releases_slot_after_oversized_request(monkeypatch):
 
     assert status == 413
     assert result["error"] == "Keyring request body is too large."
-    assert slots.acquired == 1
-    assert slots.released == 1
+    assert released == [True]
+
+
+def test_google_subject_validation_checks_google_claims(monkeypatch):
+    class FakeResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "iss": "https://accounts.google.com",
+                "aud": keyring_module.CLIENT_ID,
+                "sub": "google-subject-123",
+                "exp": 4_102_444_800,
+            }
+
+    monkeypatch.setattr(keyring_module.http_client, "get", lambda *args, **kwargs: FakeResponse())
+
+    assert keyring_module._verified_google_subject("signed.id.token") == "google-subject-123"
+
+
+def test_google_subject_validation_rejects_wrong_audience(monkeypatch):
+    class FakeResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "iss": "https://accounts.google.com",
+                "aud": "attacker-client-id",
+                "sub": "google-subject-123",
+                "exp": 4_102_444_800,
+            }
+
+    monkeypatch.setattr(keyring_module.http_client, "get", lambda *args, **kwargs: FakeResponse())
+
+    import pytest
+
+    with pytest.raises(ValueError, match="different OAuth client"):
+        keyring_module._verified_google_subject("signed.id.token")
+
+
+def test_keyring_revocation_refuses_to_race_an_active_generation(monkeypatch):
+    from flask import Flask
+
+    class FakeStorage:
+        unlock_calls = 0
+
+        def lock(self, xuid):
+            return False
+
+        def unlock(self, xuid):
+            self.unlock_calls += 1
+
+    app = Flask(__name__)
+    _allow_keyring_request(monkeypatch)
+    storage = FakeStorage()
+    monkeypatch.setattr(keyring_module, "storage", storage)
+
+    with app.test_request_context(
+        "/keyring/revoke",
+        method="POST",
+        headers={"Authorization": "Bearer gfjproxy.gemini_cli.example"},
+    ):
+        payload, status = keyring_module.revoke()
+
+    assert status == 409
+    assert "currently in use" in payload["error"]
+    assert storage.unlock_calls == 0

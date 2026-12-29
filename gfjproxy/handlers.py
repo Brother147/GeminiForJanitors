@@ -1,4 +1,3 @@
-import re
 from typing import Any, cast
 
 from ._globals import BANNER, BANNER_VERSION, ENABLE_TEST_PROXY
@@ -26,9 +25,7 @@ API_KEY_PREFIXES = {
     "AQ.": "google",  # Authorization keys
     "csk-": "cerebras",
     "nvapi-": "nvidia",
-    "sk-ant-": "anthropic",
     "sk-or-v1-": "openrouter",
-    "sk-proj-": "openai",
     "gfjproxy.gemini_cli.": "gemini_cli",
     "gsk_": "groq",
     "rc-": "radeon",
@@ -99,6 +96,7 @@ def _handle_request(
         return JaiResult(
             403,
             "The test-only proxy provider is disabled by the server administrator.",
+            metadata=JaiResultMetadata(api_key_valid=False),
         )
 
     provider_func = PROVIDER_FUNCS.get(provider_name)
@@ -106,8 +104,9 @@ def _handle_request(
         provider_func = proxy_generate_content
     if not provider_func:
         return JaiResult(
-            500,
+            400,
             f"You have a `{provider_name}` API key but this proxy does not support it.",
+            metadata=JaiResultMetadata(api_key_valid=False),
         )
 
     model = models.get(provider_name)
@@ -130,6 +129,7 @@ def _handle_request(
             400,
             f"Missing model for {provider_name}",
             extras=extras,
+            metadata=JaiResultMetadata(api_key_valid=False),
         )
 
     xlog(user, f"Using {provider_name}/{model}")
@@ -138,45 +138,6 @@ def _handle_request(
 
 
 ################################################################################
-
-
-PERSONA_REGEX = re.compile(r"</([^<>]+?)'s Persona>")
-
-
-def parse_user_persona_names(
-    user: UserSettings, jai_req: JaiRequest
-) -> tuple[str, str]:
-    # JanitorAI sends at least four messages with roles: system, user, assistant, user
-    if len(jai_req.messages) < 4:
-        return "User", "Narrator"
-
-    user_name: str | None = None
-    first_user_message = next(
-        (m for m in jai_req.messages if m.role == "user" and len(m.text_content()) > 1),
-        None,
-    )
-    if (
-        first_user_message is not None
-        and (user_name_index := first_user_message.text_content().find(": ")) > 0
-    ):
-        user_name = first_user_message.text_content()[:user_name_index].strip()
-        xlog(user, f"Parsed user name: {user_name!r}")
-    if not user_name:
-        xlog(user, "User name not parsed")
-        user_name = "User"
-
-    persona_name: str | None = None
-    system_message = jai_req.messages[0]
-    if system_message.role == "system" and isinstance(system_message.content, str) and (
-        persona_match := PERSONA_REGEX.search(system_message.content)
-    ):
-        persona_name = str(persona_match.group(1)).strip()
-        xlog(user, f"Parsed persona name: {persona_name!r}")
-    if not persona_name:
-        xlog(user, "Persona name not parsed")
-        persona_name = "Narrator"
-
-    return user_name, persona_name
 
 
 ################################################################################
@@ -197,7 +158,8 @@ def handle_proxy_test(
         jai_req.messages,
     )
 
-    user.valid = result.metadata.api_key_valid
+    if result.metadata.api_key_valid is not None:
+        user.valid = result.metadata.api_key_valid
 
     if not result:
         track_stats("r.test.failed")
@@ -232,8 +194,6 @@ def handle_chat_message(
     if not jai_req.messages:
         return response.add_error("Invalid request: messages cannot be empty.", 400)
 
-    _user_name, _persona_name = parse_user_persona_names(user, jai_req)
-
     last_user_message = jai_req.messages[-1]
     if last_user_message.role == "assistant":
         if len(jai_req.messages) < 2:
@@ -244,11 +204,7 @@ def handle_chat_message(
         xlog(user, "User set prefill detected")
         last_user_message = jai_req.messages[-2]
 
-    fwp_prefill = "SYSTEM NOTE: Do not include the following words/phrases in your output under any circumstances: "
     last_user_text = last_user_message.text_content()
-    fwp_index = last_user_text.find(fwp_prefill)
-    if fwp_index != -1:
-        xlog(user, "User set forbidden words/phrases detected")
 
     if last_user_text.startswith("Rewrite/Enhance this message: "):
         xlog(user, "Handling enhance message ...")
@@ -306,7 +262,7 @@ def handle_chat_message(
         "top_p",
     ):
         value = getattr(jai_req, setting)
-        if value:
+        if setting in jai_req.provided_fields:
             xlog(user, f"Adding generation setting {setting}={value} to model.")
             settings[setting] = value
 
@@ -327,7 +283,8 @@ def handle_chat_message(
         settings,
     )
 
-    user.valid = result.metadata.api_key_valid
+    if result.metadata.api_key_valid is not None:
+        user.valid = result.metadata.api_key_valid
 
     if not result:
         track_stats(f"r.{rtype}.failed")
@@ -350,15 +307,34 @@ def handle_chat_message(
         if result.extras:
             response.add_proxy_message(result.extras)
 
-        response.add_stream(stream)
-        track_stats(f"r.{rtype}.succeeded")
-        return response
+        def stream_completed():
+            user.valid = True
+            try:
+                user.save()
+            except Exception as exc:  # noqa: BLE001 - persistence is not on the response path
+                xlog(user, f"User settings persistence failed: {type(exc).__name__}")
+            track_stats(f"r.{rtype}.succeeded")
 
-    result.text = result.text.strip()
+        def stream_failed():
+            track_stats(f"r.{rtype}.failed")
+
+        response.add_stream(
+            stream,
+            on_complete=stream_completed,
+            on_error=stream_failed,
+        )
+        track_stats(f"r.{rtype}.started")
+        return response
 
     xlog(user, f"Result text is {len(result.text.split())} words")
 
-    response.add_message(result.text)
+    response.add_message(
+        result.text,
+        reasoning=result.reasoning,
+        reasoning_details=result.reasoning_details,
+        tool_calls=result.tool_calls,
+        finish_reason=result.finish_reason,
+    )
 
     if result.extras:
         response.add_proxy_message(result.extras)

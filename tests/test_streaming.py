@@ -8,6 +8,7 @@ from gfjproxy.streaming import (
     StreamingProviderError,
     StreamingTimeoutError,
     _ManagedStream,
+    _iter_openai_text,
     gemini_sse_completion,
     openai_chat_completion,
 )
@@ -402,3 +403,37 @@ def test_response_helper_non_streaming_response_is_unchanged():
         "role": "assistant",
         "content": "Привіт",
     }
+
+
+def test_openai_stream_keeps_reasoning_and_content_separate(mocker):
+    from gfjproxy.models import JaiStreamChunk
+
+    response = mocker.MagicMock()
+    response.iter_lines.return_value = [
+        b'data: {"choices":[{"delta":{"content":"visible","reasoning":"private analysis","reasoning_details":[{"type":"text","text":"private analysis"}]}}]}',
+        b"",
+        b"data: [DONE]",
+        b"",
+    ]
+
+    chunk = next(_iter_openai_text(response))
+    assert isinstance(chunk, JaiStreamChunk)
+    assert chunk.content == "visible"
+    assert chunk.reasoning == "private analysis"
+    assert chunk.reasoning_details == [{"type": "text", "text": "private analysis"}]
+
+
+def test_response_helper_stream_serializes_reasoning_as_separate_delta():
+    from flask import Flask
+    from gfjproxy.models import JaiStreamChunk
+
+    app = Flask(__name__)
+    with app.test_request_context("/"):
+        response = ResponseHelper(use_stream=True).add_stream(
+            iter([JaiStreamChunk(content="visible", reasoning="thinking")])
+        ).build()
+        body = b"".join(response.response).decode("utf-8")
+
+    assert '"content": "visible"' in body
+    assert '"reasoning": "thinking"' in body
+    assert '"content": "visible\\nthinking"' not in body

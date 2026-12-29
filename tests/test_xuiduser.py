@@ -233,6 +233,7 @@ def test_redis_lock_timeout_covers_process_timeout(mocker):
     client = mocker.Mock()
     storage = xuiduser.RedisUserStorage.__new__(xuiduser.RedisUserStorage)
     storage._locks = {}
+    storage._locks_guard = xuiduser.Lock()
     storage._client = client
     lock = mocker.Mock()
     client.lock.return_value = lock
@@ -242,3 +243,125 @@ def test_redis_lock_timeout_covers_process_timeout(mocker):
     client.lock.assert_called_once_with(
         name=user.lockid(), timeout=xuiduser.PROCESS_TIMEOUT + 60
     )
+
+
+def test_local_storage_lock_is_exclusive_and_reusable():
+    storage = LocalUserStorage()
+    user = XUID("lock-user", secrets.token_bytes(32))
+
+    assert storage.lock(user) is True
+    assert storage.lock(user) is False
+    storage.unlock(user)
+    assert storage.lock(user) is True
+    storage.unlock(user)
+
+
+def test_new_user_settings_are_not_persistable_before_provider_validation():
+    from gfjproxy.xuiduser import UserSettings
+
+    settings = UserSettings(
+        LocalUserStorage(), XUID("unvalidated-user", secrets.token_bytes(32))
+    )
+    assert settings.valid is False
+
+
+def test_existing_user_settings_remain_persistable_after_unknown_provider_result():
+    from gfjproxy.xuiduser import UserSettings
+
+    storage = LocalUserStorage()
+    xuid = XUID("existing-user", secrets.token_bytes(32))
+    storage.put(xuid, {"use_fixturns": True})
+
+    settings = UserSettings(storage, xuid)
+    assert settings.valid is True
+
+
+def test_keyring_redis_key_name_does_not_contain_proxy_api_key():
+    api_key = "gfjproxy.gemini_cli.https://proxy.example.test.some-digest"
+    storage_key = RedisUserStorage._keyring_storage_key(api_key)
+
+    assert storage_key.startswith("keyring:v2:")
+    assert api_key not in storage_key
+
+
+def test_legacy_keyring_entry_is_migrated_to_encrypted_hashed_key(monkeypatch):
+    from cryptography.fernet import Fernet, MultiFernet
+    import gfjproxy.keyring_crypto as keyring_crypto
+
+    class FakeRedis:
+        def __init__(self, initial):
+            self.values = dict(initial)
+            self.expiry = {}
+
+        def get(self, key):
+            return self.values.get(key)
+
+        def set(self, key, value, ex=None):
+            self.values[key] = value
+            self.expiry[key] = ex
+
+        def delete(self, *keys):
+            deleted = 0
+            for key in keys:
+                if key in self.values:
+                    del self.values[key]
+                    deleted += 1
+            return deleted
+
+    key = "gfjproxy.gemini_cli.old-proxy-key"
+    legacy_value = '{"access_token":"access","refresh_token":"refresh"}'
+    fake = FakeRedis({f"keyring:{key}": legacy_value.encode("utf-8")})
+    storage = RedisUserStorage.__new__(RedisUserStorage)
+    storage._client = fake
+    monkeypatch.setattr(
+        keyring_crypto,
+        "_cipher",
+        MultiFernet([Fernet(Fernet.generate_key())]),
+    )
+
+    assert storage.keyring_get(key) == legacy_value
+    new_key = storage._keyring_storage_key(key)
+    assert new_key in fake.values
+    assert fake.values[new_key].startswith(b"enc:v1:")
+    assert f"keyring:{key}" not in fake.values
+
+
+def test_legacy_project_cache_migrates_as_plain_value_then_encrypts(monkeypatch):
+    from cryptography.fernet import Fernet, MultiFernet
+    import gfjproxy.keyring_crypto as keyring_crypto
+
+    class FakeRedis:
+        def __init__(self, initial):
+            self.values = dict(initial)
+            self.expiry = {}
+
+        def get(self, key):
+            return self.values.get(key)
+
+        def set(self, key, value, ex=None):
+            self.values[key] = value
+            self.expiry[key] = ex
+
+        def delete(self, *keys):
+            deleted = 0
+            for key in keys:
+                if key in self.values:
+                    del self.values[key]
+                    deleted += 1
+            return deleted
+
+    cache_key = "project:" + "a" * 64
+    fake = FakeRedis({f"keyring:{cache_key}": b"legacy-project-id"})
+    storage = RedisUserStorage.__new__(RedisUserStorage)
+    storage._client = fake
+    monkeypatch.setattr(
+        keyring_crypto,
+        "_cipher",
+        MultiFernet([Fernet(Fernet.generate_key())]),
+    )
+
+    assert storage.keyring_get(cache_key) == "legacy-project-id"
+    new_key = storage._keyring_storage_key(cache_key)
+    assert new_key in fake.values
+    assert fake.values[new_key].startswith(b"enc:v1:")
+    assert f"keyring:{cache_key}" not in fake.values

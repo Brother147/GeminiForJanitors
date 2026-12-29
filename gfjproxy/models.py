@@ -8,7 +8,7 @@ from json import loads
 from math import isfinite
 from typing import Any
 
-from .commands import Command, parse_message, strip_message
+from .commands import Command, parse_message
 from .utils import comma_split
 
 ################################################################################
@@ -44,7 +44,7 @@ class JaiMessage:
         content = data.get("content", ".")
         if content is not None and not isinstance(content, (str, list)):
             raise TypeError("Message content must be a string, array, or null")
-        if isinstance(content, str) and len(content) > 8 * 1024 * 1024:
+        if isinstance(content, str) and len(content) > 4 * 1024 * 1024:
             raise ValueError("Message content is too large")
         if isinstance(content, list) and len(content) > 4096:
             raise ValueError("Message content contains too many parts")
@@ -56,7 +56,9 @@ class JaiMessage:
             if jai_msg.role == "user":
                 jai_msg.commands, jai_msg.content = parse_message(content)
             else:
-                jai_msg.content = strip_message(content)
+                # System/developer/assistant content is prompt data. Preserve it
+                # verbatim instead of normalizing significant whitespace.
+                jai_msg.content = content
         else:
             jai_msg.content = content
 
@@ -105,6 +107,7 @@ class JaiRequest:
     top_k: int = 0
     top_p: float = 0.0
     extra_params: dict[str, Any] = field(default_factory=dict)
+    provided_fields: set[str] = field(default_factory=set)
 
     # Request URL
     quiet: bool = False
@@ -134,16 +137,16 @@ class JaiRequest:
         if max_tokens is not None:
             if isinstance(max_tokens, bool) or not isinstance(max_tokens, int):
                 raise TypeError("Request max_tokens must be an integer")
-            if not 0 <= max_tokens <= 1_000_000:
-                raise ValueError("Request max_tokens is outside the supported range")
+            if not 0 <= max_tokens <= 131_072:
+                raise ValueError("Request max_tokens must be between 0 and 131072")
             jai_req.max_tokens = max_tokens
 
         messages = data.get("messages")
         if messages is not None:
             if not isinstance(messages, list):
                 raise TypeError("Request messages must be a list")
-            if len(messages) > 8192:
-                raise ValueError("Request contains too many messages")
+            if len(messages) > 512:
+                raise ValueError("Request contains too many messages (maximum 512)")
             jai_req.messages = [JaiMessage.parse(jai_msg) for jai_msg in messages]
 
         models = data.get("model")
@@ -191,19 +194,33 @@ class JaiRequest:
             if value is not None:
                 if isinstance(value, bool) or not isinstance(value, (int, float)):
                     raise TypeError(f"Request {field_name} must be a number")
-                if abs(value) > 1_000_000 or not isfinite(value):
+                if not isfinite(value):
+                    raise ValueError(f"Request {field_name} must be finite")
+                bounds = {
+                    "temperature": (0.0, 2.0),
+                    "frequency_penalty": (-2.0, 2.0),
+                    "repetition_penalty": (0.0, 2.0),
+                    "top_p": (0.0, 1.0),
+                }
+                minimum, maximum = bounds[field_name]
+                if not minimum <= value <= maximum:
                     raise ValueError(
-                        f"Request {field_name} is outside the supported range"
+                        f"Request {field_name} must be between {minimum} and {maximum}"
                     )
                 setattr(jai_req, field_name, value)
+                jai_req.provided_fields.add(field_name)
 
         top_k = data.get("top_k")
         if top_k is not None:
             if isinstance(top_k, bool) or not isinstance(top_k, int):
                 raise TypeError("Request top_k must be an integer")
-            if not 0 <= top_k <= 1_000_000:
-                raise ValueError("Request top_k is outside the supported range")
+            if not 0 <= top_k <= 1000:
+                raise ValueError("Request top_k must be between 0 and 1000")
             jai_req.top_k = top_k
+            jai_req.provided_fields.add("top_k")
+
+        if "max_tokens" in data:
+            jai_req.provided_fields.add("max_tokens")
 
         # Keep every other JSON field. Provider adapters decide which options
         # their upstream API accepts; this layer must not discard new JanitorAI
@@ -215,10 +232,24 @@ class JaiRequest:
         jai_req.extra_params = {
             key: value for key, value in data.items() if key not in known_fields
         }
+        n = jai_req.extra_params.get("n", 1)
+        if isinstance(n, bool) or not isinstance(n, int) or n != 1:
+            raise ValueError("This proxy supports exactly one completion choice (n=1)")
 
         return jai_req
 
 ################################################################################
+
+
+@dataclass(kw_only=True, slots=True)
+class JaiStreamChunk:
+    """One normalized OpenAI-compatible stream delta."""
+
+    content: str | None = None
+    reasoning: str | None = None
+    reasoning_details: Any | None = None
+    tool_calls: list[dict[str, Any]] | None = None
+    finish_reason: str | None = None
 
 
 @dataclass(kw_only=True, slots=True)
@@ -233,7 +264,7 @@ class JaiResultTokenUsage:
 class JaiResultMetadata:
     "JanitorAI Generate Content Result Metadata"
 
-    api_key_valid: bool = True
+    api_key_valid: bool | None = None
     rejection_feedback: str = ""
     token_usage: JaiResultTokenUsage | None = None
 
@@ -247,7 +278,11 @@ class JaiResult:
     error: str
     extras: str
     metadata: JaiResultMetadata
-    stream: Iterator[str] | None
+    stream: Iterator[Any] | None
+    reasoning: str | None
+    reasoning_details: Any | None
+    finish_reason: str | None
+    tool_calls: list[dict[str, Any]] | None
 
     def __init__(
         self,
@@ -256,7 +291,11 @@ class JaiResult:
         *,
         extras: str = "",
         metadata: JaiResultMetadata | None = None,
-        stream: Iterator[str] | None = None,
+        stream: Iterator[Any] | None = None,
+        reasoning: str | None = None,
+        reasoning_details: Any | None = None,
+        finish_reason: str | None = None,
+        tool_calls: list[dict[str, Any]] | None = None,
     ):
         self.status = status
 
@@ -270,6 +309,10 @@ class JaiResult:
         self.extras = extras
         self.metadata = metadata or JaiResultMetadata()
         self.stream = stream
+        self.reasoning = reasoning
+        self.reasoning_details = reasoning_details
+        self.finish_reason = finish_reason
+        self.tool_calls = tool_calls
 
     def __bool__(self) -> bool:
         return self.status == 200

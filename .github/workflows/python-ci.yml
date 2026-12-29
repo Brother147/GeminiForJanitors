@@ -2,6 +2,7 @@ name: Python CI
 
 on:
   push:
+  pull_request:
 
 permissions:
   contents: read
@@ -27,6 +28,9 @@ jobs:
         with:
           redis-version: 7
 
+      # Regenerate the lock when pyproject.toml changes, then test the exact lock.
+      - run: uv lock --upgrade-package cryptography
       - run: uv sync --locked --all-extras --dev
+      - run: uv run python -m compileall -q gfjproxy
       - run: uv run ruff check
       - run: uv run pytest

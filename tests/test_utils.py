@@ -322,3 +322,16 @@ def test_response_helper_logs_stream_progress(mocker):
 
     messages = [call.args[1] for call in mock_log.call_args_list]
     assert "Streaming response progress: 1 provider chunk(s)" in messages
+
+
+def test_redact_secret_text_removes_literal_and_bearer_credentials():
+    from gfjproxy.utils import redact_secret_text
+
+    text = redact_secret_text(
+        'Authorization: Bearer token-123; {"refresh_token":"refresh-456"}',
+        "token-123",
+    )
+
+    assert "token-123" not in text
+    assert "refresh-456" not in text
+    assert "[REDACTED]" in text

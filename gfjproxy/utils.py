@@ -34,10 +34,12 @@ class ResponseMessage:
     """Response message model."""
 
     kind: MessageKind
-
     text: str
-
     status_code: int | None = None
+    reasoning: str | None = None
+    reasoning_details: object | None = None
+    tool_calls: list[dict] | None = None
+    finish_reason: str | None = None
 
 
 class ResponseHelper:
@@ -53,6 +55,8 @@ class ResponseHelper:
         self._use_stream = use_stream
         self._wrap_errors = wrap_errors
         self._stream = None
+        self._stream_on_complete = None
+        self._stream_on_error = None
 
     def add_error(self, message, status_code: int):
         self._messages.append(
@@ -65,10 +69,25 @@ class ResponseHelper:
         self._status = status_code
         return self
 
-    def add_message(self, *messages):
-        for message in messages:
+    def add_message(
+        self,
+        *messages,
+        reasoning: str | None = None,
+        reasoning_details: object | None = None,
+        tool_calls: list[dict] | None = None,
+        finish_reason: str | None = None,
+    ):
+        for index, message in enumerate(messages):
+            is_last = index == len(messages) - 1
             self._messages.append(
-                ResponseMessage(kind=MessageKind.CHAT, text=str(message))
+                ResponseMessage(
+                    kind=MessageKind.CHAT,
+                    text=str(message),
+                    reasoning=reasoning if is_last else None,
+                    reasoning_details=reasoning_details if is_last else None,
+                    tool_calls=tool_calls if is_last else None,
+                    finish_reason=finish_reason if is_last else None,
+                )
             )
         return self
 
@@ -79,31 +98,42 @@ class ResponseHelper:
             )
         return self
 
-    def add_stream(self, chunks):
+    def add_stream(self, chunks, *, on_complete=None, on_error=None):
         self._stream = chunks
+        self._stream_on_complete = on_complete
+        self._stream_on_error = on_error
         return self
 
     @staticmethod
-    def _format_sse_delta(text: str) -> bytes:
+    def _format_sse_delta(
+        text: str | None = None,
+        *,
+        reasoning: str | None = None,
+        reasoning_details: object | None = None,
+        tool_calls: list[dict] | None = None,
+    ) -> bytes:
+        delta: dict = {}
+        if text is not None:
+            delta["content"] = text
+        if reasoning is not None:
+            delta["reasoning"] = reasoning
+        if reasoning_details is not None:
+            delta["reasoning_details"] = reasoning_details
+        if tool_calls is not None:
+            delta["tool_calls"] = tool_calls
+        if not delta:
+            delta["content"] = ""
         return (
             "data: "
             + json.dumps(
-                {
-                    "choices": [
-                        {
-                            "index": 0,
-                            "delta": {"content": text},
-                            "finish_reason": None,
-                        }
-                    ]
-                },
+                {"choices": [{"index": 0, "delta": delta, "finish_reason": None}]},
                 ensure_ascii=False,
             )
             + "\n\n"
         ).encode("utf-8")
 
     @staticmethod
-    def _format_sse_finish() -> bytes:
+    def _format_sse_finish(finish_reason: str = "stop") -> bytes:
         return (
             "data: "
             + json.dumps(
@@ -112,7 +142,7 @@ class ResponseHelper:
                         {
                             "index": 0,
                             "delta": {},
-                            "finish_reason": "stop",
+                            "finish_reason": finish_reason,
                         }
                     ]
                 },
@@ -169,8 +199,11 @@ class ResponseHelper:
             if self._stream is not None:
 
                 def generate():
+                    from .models import JaiStreamChunk
+
                     stream = iter(self._stream)
                     completed = False
+                    failed = False
                     provider_chunks = 0
                     provider_chars = 0
                     next_progress_log = (
@@ -183,8 +216,21 @@ class ResponseHelper:
                         # ignore comment-only SSE frames.
                         yield self._format_sse_delta("")
 
+                        finish_reason = "stop"
                         for chunk in stream:
-                            if chunk:
+                            if isinstance(chunk, JaiStreamChunk):
+                                if chunk.finish_reason:
+                                    finish_reason = chunk.finish_reason
+                                visible_chars = len(chunk.content or "") + len(chunk.reasoning or "")
+                                provider_chunks += 1
+                                provider_chars += visible_chars
+                                yield self._format_sse_delta(
+                                    chunk.content,
+                                    reasoning=chunk.reasoning,
+                                    reasoning_details=chunk.reasoning_details,
+                                    tool_calls=chunk.tool_calls,
+                                )
+                            elif chunk:
                                 chunk_text = self._stream_chunk_text(chunk)
                                 provider_chunks += 1
                                 provider_chars += len(chunk_text)
@@ -226,6 +272,8 @@ class ResponseHelper:
                     except GeneratorExit:
                         raise
                     except Exception as exc:  # noqa: BLE001 - stream boundary
+                        failed = True
+                        finish_reason = "error"
                         from .logging import xlog
 
                         status_code = getattr(exc, "status_code", None)
@@ -241,7 +289,6 @@ class ResponseHelper:
                         yield self._format_sse_delta(
                             f"{self.PROXY_TAG_OPEN}{self._stream_error_message(exc)}{self.PROXY_TAG_CLOSE}"
                         )
-                        completed = True
                     finally:
                         close = getattr(stream, "close", None)
                         if callable(close):
@@ -249,7 +296,18 @@ class ResponseHelper:
                                 close()
 
                     if completed:
-                        yield self._format_sse_finish()
+                        callback = self._stream_on_complete
+                        if callable(callback):
+                            with suppress(Exception):
+                                callback()
+                    elif failed:
+                        callback = self._stream_on_error
+                        if callable(callback):
+                            with suppress(Exception):
+                                callback()
+
+                    if completed or failed:
+                        yield self._format_sse_finish(finish_reason)
                         yield self._format_sse_done()
 
                 return Response(
@@ -280,21 +338,33 @@ class ResponseHelper:
                 direct_passthrough=True,
             )
         else:
+            message_payload = {"role": "assistant", "content": self.message}
+            finish_reason = "stop"
+            # Proxy notices may be appended after the provider answer. Preserve
+            # provider metadata from the last actual assistant message instead
+            # of dropping reasoning/tool calls merely because a banner exists.
+            source = next(
+                (
+                    msg for msg in reversed(self._messages)
+                    if msg.kind == MessageKind.CHAT
+                    and any((msg.reasoning is not None, msg.reasoning_details is not None,
+                             msg.tool_calls is not None, msg.finish_reason is not None))
+                ),
+                next((msg for msg in reversed(self._messages) if msg.kind == MessageKind.CHAT), None),
+            )
+            if source is not None:
+                if source.reasoning is not None:
+                    message_payload["reasoning"] = source.reasoning
+                if source.reasoning_details is not None:
+                    message_payload["reasoning_details"] = source.reasoning_details
+                if source.tool_calls is not None:
+                    message_payload["tool_calls"] = source.tool_calls
+                finish_reason = source.finish_reason or ("tool_calls" if source.tool_calls else "stop")
             return Response(
                 response=[
                     json.dumps(
-                        {
-                            "choices": [
-                                {
-                                    "index": 0,
-                                    "message": {
-                                        "role": "assistant",
-                                        "content": self.message,
-                                    },
-                                    "finish_reason": "stop",
-                                }
-                            ]
-                        }
+                        {"choices": [{"index": 0, "message": message_payload, "finish_reason": finish_reason}]},
+                        ensure_ascii=False,
                     )
                 ],
                 status=200,
@@ -396,6 +466,32 @@ def is_proxy_test(request_json: dict) -> bool:
 
 def comma_split(s: str) -> list[str]:
     return [t for t in map(str.strip, s.split(",")) if t]
+
+
+def redact_secret_text(value: object, secret: str | None = None) -> str:
+    """Redact a supplied credential and common bearer/token fields from text.
+
+    Provider error payloads are untrusted and occasionally echo request headers.
+    Keep useful diagnostics while preventing obvious credential reflection.
+    """
+    from urllib.parse import quote
+
+    text = str(value)
+    if secret:
+        for candidate in {secret, quote(secret, safe="")}:
+            if candidate:
+                text = text.replace(candidate, "[REDACTED]")
+    text = re.sub(
+        r"(?i)(authorization\s*[:=]\s*bearer\s+)[^\s,;\"']+",
+        r"\1[REDACTED]",
+        text,
+    )
+    text = re.sub(
+        r"(?i)([\"']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token)[\"']?\s*[:=]\s*[\"']?)[^\"'\s,}]+",
+        r"\1[REDACTED]",
+        text,
+    )
+    return text[:4000]
 
 
 def safe_response_json(response) -> object:

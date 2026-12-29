@@ -31,10 +31,17 @@ The request parser retains unknown top-level fields and complete message objects
 
 - Request bodies are limited to 32 MiB by default (`GFJPROXY_MAX_REQUEST_BYTES`). Increase this only when your trusted use case genuinely needs larger histories.
 - Browser CORS is limited to `https://janitorai.com` and `https://www.janitorai.com` by default. Add trusted origins with the comma-separated `GFJPROXY_CORS_ORIGINS` variable; setting it to `*` deliberately reopens cross-origin access.
-- Production requires a persistent XUID secret of at least 32 UTF-8 bytes. Keep `GFJPROXY_XUID_SECRET` private and stable across deployments.
-- The generic `proxy/` provider is disabled by default because it can make outbound requests. To enable it for controlled testing, set `GFJPROXY_ENABLE_TEST_PROXY=1` and list exact trusted HTTPS hostnames in `GFJPROXY_TEST_PROXY_ALLOWED_HOSTS` (comma-separated). Private, loopback, local, and reserved targets are rejected. Do not enable this feature on a public instance unless you control every allowed host.
-- Gemini CLI credential submissions are capped at 128 KiB (`GFJPROXY_KEYRING_MAX_REQUEST_BYTES`) and limited to two concurrent validation operations per worker. Credential responses are marked `Cache-Control: no-store`.
-- API-key rotation lists accept up to 10 keys by default (`GFJPROXY_MAX_API_KEYS`, configurable up to 50).
+- Production requires Redis, a persistent XUID secret of at least 32 UTF-8 bytes (`GFJPROXY_XUID_SECRET`), a public HTTPS URL (`GFJPROXY_EXTERNAL_URL`, or a platform-provided URL), and an encryption key for the Gemini CLI Keyring. Keep all secrets private and stable across deployments.
+- Generate a Fernet encryption key with `uv run python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"` and set it as `GFJPROXY_KEYRING_ENCRYPTION_KEYS`. For rotation, provide a comma-separated list with the new key first and old keys after it; new credentials use the first key while old entries can still be decrypted. Remove old keys only after credentials have been re-saved or expired. Legacy plaintext Keyring entries are migrated to encrypted, HMAC-named Redis entries the first time their existing proxy key is used; entries that fail JSON validation must be recreated.
+- Gemini CLI Keyring credentials are encrypted before persistent Redis storage, expire after 90 days by default, and can be removed with `POST /keyring/revoke` using the proxy key in `Authorization: Bearer <key>`. Local revocation always happens; Google token revocation is best-effort.
+- Proxy requests are rate-limited by client IP before JSON parsing and by a stable HMAC-derived API-key identity after authentication (`GFJPROXY_RATE_LIMIT`, `GFJPROXY_USER_RATE_LIMIT`). JanitorAI may share egress IPs, so the IP limit is intentionally generous. `GFJPROXY_TRUSTED_PROXY_HOPS` defaults to `0`; set it only to the exact number of trusted reverse-proxy hops so `X-Forwarded-For` cannot be spoofed. The Render blueprint sets this to `1` for its platform proxy.
+- Active streams and Gemini CLI Keyring operations use shared Redis-backed concurrency leases (`GFJPROXY_MAX_ACTIVE_STREAMS`, default 32; `GFJPROXY_MAX_ACTIVE_KEYRING`, default 2), so limits apply across Gunicorn workers. User records expire after 30 days; Keyring credentials expire after 90 days by default (`GFJPROXY_KEYRING_TTL_SECONDS`). Aggregate statistics are best-effort and cannot fail a completed model response.
+- The generic `proxy/` provider is disabled by default and is forcibly disabled in production because it can make outbound requests. For local development testing only, set `GFJPROXY_DEVELOPMENT=1`, `GFJPROXY_ENABLE_TEST_PROXY=1`, and list exact trusted HTTPS hostnames in `GFJPROXY_TEST_PROXY_ALLOWED_HOSTS` (comma-separated). Private, loopback, local, and reserved targets are rejected.
+- Gemini CLI credential submissions are capped at 128 KiB (`GFJPROXY_KEYRING_MAX_REQUEST_BYTES`) and limited by a shared per-IP rate limit and a shared Redis-backed concurrency cap. Google ID tokens are verified with Google before a persistent key is issued. Credential responses are marked `Cache-Control: no-store`.
+- New user profiles are persisted only after a provider returns a successful response; upstream errors other than an explicit authentication failure are treated as inconclusive and do not mark a key valid.
+- API-key rotation lists accept up to 10 keys by default (`GFJPROXY_MAX_API_KEYS`, configurable up to 50). Only one completion choice (`n=1`) is supported.
+- `/live` is a process liveness check, `/ready` verifies the configured storage dependency, and both `/diagnostics` and `/stats` require `Authorization: Bearer <GFJPROXY_STATS_TOKEN>`. Without a token, these operational endpoints return 404. Use a random token of at least 32 UTF-8 bytes; leave it unset to keep both endpoints private and inaccessible.
+- Google Gemini uses the provider's default safety settings unless the operator explicitly enables `GFJPROXY_GEMINI_DISABLE_SAFETY_FILTERS=1`. Google may still enforce platform-level restrictions.
 
 ## Running locally
 
@@ -96,7 +103,12 @@ Alternatively, you can open this link https://github.com/vu5eruz/GeminiForJanito
 
 ### Running GeminiForJanitors
 
-Make sure your command line's current working directory is within your copy's folder.
+Make sure your command line's current working directory is within your copy's folder. This release adds the `cryptography` dependency for encrypted OAuth storage; refresh the dependency lock once after updating the source:
+
+```sh
+uv lock --upgrade-package cryptography
+uv sync
+```
 
 By default, GeminiForJanitors expects to have a Redis database. This is not necessary for running locally, so to disable this, you need to run the following command depending on your operating system:
 
@@ -160,7 +172,7 @@ In your service settings, you can copy and paste your proxy's URL. It is ready t
 
 <img src="images/railway-4.jpg" width="45%" />
 
-Here, you can configure a few proxy settings. The two variables that come by default (`GFJPROXY_REDIS_URL` and `GFJPROXY_XUID_SECRET`) should NOT be changed, as doing so can break the proxy. To make the proxy identify as yours, first press **New Variable**.
+Here, configure the proxy secrets. Keep the generated `GFJPROXY_REDIS_URL` and `GFJPROXY_XUID_SECRET` stable; changing them resets stored user identity and settings. Add `GFJPROXY_KEYRING_ENCRYPTION_KEYS` as a new variable. Generate its value locally with `uv run python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`. Do not share this key or commit it. Also ensure a public domain is enabled under Railway Networking; Railway exposes it as `RAILWAY_PUBLIC_DOMAIN`. If that variable is unavailable, set `GFJPROXY_EXTERNAL_URL` to the full `https://` URL of the service. Optionally set `GFJPROXY_STATS_TOKEN` to a separate random secret of at least 32 bytes to access `/stats` and `/diagnostics`.
 
 <img src="images/railway-5.jpg" width="45%" />
 
@@ -240,3 +252,15 @@ Use the normal provider/model syntax:
 - Model: `radeon/DeepSeek-V4-Flash`
 
 The model is **not hard-coded** in the proxy. JanitorAI's `model` value is passed through to AMD Radeon Cloud unchanged, so use the current model ID from AMD's `/v1/models` catalog.
+
+
+## Gemini CLI Keyring maintenance
+
+To revoke a Keyring API key, send a POST request to `/keyring/revoke` with the complete proxy API key in the Authorization header:
+
+```sh
+curl -X POST "https://YOUR-PROXY-URL/keyring/revoke" \
+  -H "Authorization: Bearer gfjproxy.gemini_cli.YOUR-KEY"
+```
+
+The credentials are removed from the proxy even if Google's revocation endpoint is temporarily unavailable. Treat the generated API key as a secret: anyone possessing it can use and revoke the associated Gemini CLI credentials.

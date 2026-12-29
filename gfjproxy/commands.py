@@ -159,7 +159,13 @@ def fixturns(args, user, jai_req, response):
 @command(argspec=r"\d+")
 def max_tokens(args, user, jai_req, response):
     """Set the output-token limit for this request."""
-    jai_req.max_tokens = int(args)
+    value = int(args)
+    if value > 131_072:
+        return response.add_proxy_message(
+            "Max tokens must be between 0 and 131072. The command does not override provider model limits."
+        )
+    jai_req.max_tokens = value
+    jai_req.provided_fields.add("max_tokens")
     return response
 
 
@@ -175,9 +181,13 @@ def dice_roll(args, user, jai_req, response):
             f"Invalid dice syntax `{args}`\nUse the `//help dice` command for more info."
         )
 
-    count = min(max(int(match.group(1) or "1", base=10), 1), 100)
-    faces = max(int(match.group(2), base=10), 2)
-    extra = int((match.group(3) or "0"), base=10)
+    count = int(match.group(1) or "1", base=10)
+    faces = int(match.group(2), base=10)
+    extra = int(match.group(3) or "0", base=10)
+    if not 1 <= count <= 100 or not 2 <= faces <= 1_000_000 or abs(extra) > 100_000_000:
+        return response.add_proxy_message(
+            "Dice limits: 1–100 dice, 2–1000000 faces, modifier ±100000000."
+        )
 
     rolls = [randint(1, faces) for _ in range(count)]
     result = sum(rolls) + extra
@@ -189,14 +199,20 @@ def dice_roll(args, user, jai_req, response):
         result_str += f" = {result}"
     result_str += "."
 
-    jai_req.append_message(
-        "user",
-        "\n".join(
-            [
-                "<system>",
-                f"  User {result_str}.",
-                "</system>",
-            ]
+    # Import locally to avoid a models <-> commands module import cycle.
+    from .models import JaiMessage
+
+    # This is an actual system-role message, not pseudo-XML inside user text.
+    # Gemini adapters move system messages to systemInstruction; OpenAI-style
+    # providers receive the separate role unchanged.
+    jai_req.messages.insert(
+        0,
+        JaiMessage(
+            role="system",
+            content=(
+                "Proxy-generated dice result (authoritative): "
+                f"{result_str} Do not reroll or alter this result."
+            ),
         ),
     )
 
@@ -263,7 +279,7 @@ Examples:
 
 Syntax: `[count]d(faces)[p|m(extra)]`.
 
-The result is inserted into the request as a system-style note for the model and is also shown to you.
+The result is inserted into the conversation as a clearly labelled proxy-generated note and is also shown to you.
 """
 
 
@@ -281,7 +297,7 @@ You can use this to get more messages out of keys with limited quotas \
 
 ## **Notes**
 
-There is no limit as to how many keys you can use.
+You can use up to 10 keys by default (the server administrator may configure a maximum of 50).
 
 The proxy goes one by one through every key in the same order you put them.
 
@@ -387,46 +403,42 @@ def help(args, user, jai_req, response):
 ################################################################################
 
 def parse_message(message: str) -> tuple[list[Command], str]:
-    """Parse an message into a list of commands and the message's content."""
+    """Parse known proxy commands at the beginning of a user message only.
 
-    message = message.strip()
+    Only argument-taking commands consume the next non-space token. Text after
+    a no-argument command remains part of the user's message, and ``//`` in
+    URLs, code blocks, or ordinary prose is never interpreted as a command.
+    """
+    commands: list[Command] = []
+    remaining = message
 
-    if "//" not in message:
-        # No commands to parse
-        return [], _stripmultispace(message)
+    while True:
+        marker = re.match(r"^\s*//([A-Za-z_][A-Za-z0-9_]*)\b", remaining)
+        if marker is None:
+            break
 
-    commands = []
-    content = []
+        command_name = marker.group(1).lower()
+        command_def = COMMANDS.get(command_name)
+        if command_name in REMOVED_COMMANDS:
+            return commands, ""
+        if command_def is None:
+            break
 
-    cmd_argcount = 0
-    prev_token = ""
-    for token in _tokenize(message):
-        if not cmd_argcount:
-            if prev_token.startswith("//") and token.lower() in REMOVED_COMMANDS:
-                # Drop the command marker and ignore the obsolete command and
-                # everything after it, matching the legacy parser behaviour.
-                content.pop()
-                break
-            if prev_token.startswith("//") and (cmd := COMMANDS.get(token.lower())):
-                cmd_argcount = cmd["argcount"]
-                commands.append(Command(token, func=cmd["func"]))
-                content.pop()  # Remove "//" token
-            else:
-                content.append(token)
-        elif token.isspace():
-            continue  # Skip white space between a command and its arguments
-        elif token.isalnum():
-            cmd_argcount -= 1
-            commands[-1].args += token  # Valid argument
-        else:
-            # Invalid token means there was no valid or not enough arguments
-            cmd_argcount = 0  # Stop parsing
-            content.append(token)  # Add the token as if there wasn't a command
-            # The command function will show the appropriate error to the user
+        cursor = marker.end()
+        args = ""
+        if command_def["argcount"]:
+            argument = re.match(r"\s+(\S+)", remaining[cursor:])
+            if argument is not None and not argument.group(1).startswith("//"):
+                args = argument.group(1)
+                cursor += argument.end()
 
-        prev_token = token
+        commands.append(Command(command_name, args, func=command_def["func"]))
+        remaining = remaining[cursor:]
 
-    return commands, _stripmultispace("".join(content).strip())
+        if not re.match(r"^\s*//", remaining):
+            break
+
+    return commands, remaining.lstrip("\r\n ")
 
 
 ################################################################################

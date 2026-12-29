@@ -120,3 +120,16 @@ def test_jai_request_rejects_negative_max_tokens():
 def test_jai_request_rejects_too_many_messages():
     with pytest.raises(ValueError):
         JaiRequest.parse({"messages": [{}] * 8193})
+
+
+def test_jai_request_accepts_json_string():
+    import json
+
+    payload = {
+        "model": "gemini-2.5-flash",
+        "messages": [{"role": "user", "content": "hello"}],
+        "reasoning_effort": "high",
+    }
+    request = JaiRequest.parse(json.dumps(payload))
+    assert request.models["google"] == "gemini-2.5-flash"
+    assert request.extra_params["reasoning_effort"] == "high"

@@ -9,6 +9,7 @@ from typing import Any
 
 import httpx2
 
+from .models import JaiStreamChunk
 from .http_client import http_client
 
 STREAM_HEARTBEAT_INTERVAL = 10.0
@@ -36,7 +37,7 @@ class StreamingTimeoutError(RuntimeError):
     """Raised when an upstream streaming request times out."""
 
 
-class _ManagedStream(Iterator[str]):
+class _ManagedStream(Iterator[str | JaiStreamChunk]):
     """Lazy HTTP stream with explicit ownership, heartbeats, and cleanup.
 
     The upstream request is opened on the first ``next()`` but in a background
@@ -47,7 +48,7 @@ class _ManagedStream(Iterator[str]):
     def __init__(
         self,
         open_factory: Callable[[], tuple[AbstractContextManager, Any]],
-        iterator_factory: Callable[[Any], Iterator[str]],
+        iterator_factory: Callable[[Any], Iterator[Any]],
         *,
         heartbeat_interval: float = STREAM_HEARTBEAT_INTERVAL,
     ):
@@ -55,7 +56,7 @@ class _ManagedStream(Iterator[str]):
         self._iterator_factory = iterator_factory
         self._heartbeat_interval = heartbeat_interval
         self._context: AbstractContextManager | None = None
-        self._iterator: Iterator[str] | None = None
+        self._iterator: Iterator[Any] | None = None
         self._worker: threading.Thread | None = None
         self._queue: Queue[tuple[object, Any]] = Queue(maxsize=32)
         self._stop_event = threading.Event()
@@ -94,7 +95,7 @@ class _ManagedStream(Iterator[str]):
             return True
 
     def _install_upstream(
-        self, context: AbstractContextManager, iterator: Iterator[str]
+        self, context: AbstractContextManager, iterator: Iterator[Any]
     ) -> bool:
         with self._state_lock:
             if self._closed or self._stop_event.is_set():
@@ -105,7 +106,7 @@ class _ManagedStream(Iterator[str]):
 
     def _pump(self) -> None:
         context: AbstractContextManager | None = None
-        iterator: Iterator[str] | None = None
+        iterator: Iterator[Any] | None = None
 
         try:
             context, response = self._open_factory()
@@ -157,10 +158,25 @@ class _ManagedStream(Iterator[str]):
             if not self._stop_event.is_set():
                 self._put(_QUEUE_ERROR, exc)
         finally:
+            # The producer thread owns and closes its parser iterator. The
+            # consumer may close the HTTP context to interrupt network reads,
+            # but must never call generator.close() while next() is executing.
+            if iterator is not None:
+                close_iterator = getattr(iterator, "close", None)
+                if callable(close_iterator):
+                    with suppress(Exception):
+                        close_iterator()
+            if context is not None and not self._stop_event.is_set():
+                _close_stream(context)
+            with self._state_lock:
+                if self._context is context:
+                    self._context = None
+                if self._iterator is iterator:
+                    self._iterator = None
             if not self._stop_event.is_set():
                 self._put(_QUEUE_END, None)
 
-    def __next__(self) -> str:
+    def __next__(self) -> str | JaiStreamChunk:
         with self._state_lock:
             if self._closed:
                 raise StopIteration
@@ -191,19 +207,13 @@ class _ManagedStream(Iterator[str]):
                 return
             self._closed = True
             self._stop_event.set()
-            iterator = self._iterator
             context = self._context
             worker = self._worker
-            self._iterator = None
             self._context = None
             self._worker = None
 
-        if iterator is not None:
-            close = getattr(iterator, "close", None)
-            if callable(close):
-                with suppress(Exception):
-                    close()
-
+        # Closing the response context interrupts a blocked network read. The
+        # producer thread closes its iterator in its own finally block.
         if context is not None:
             _close_stream(context)
 
@@ -217,58 +227,59 @@ def _decode_line(line: str | bytes) -> str:
     return line
 
 
-def _open_context(
-    url: str,
-    *,
-    request: dict[str, Any],
-    headers: dict[str, str],
-    timeout: float,
-) -> tuple[AbstractContextManager, Any]:
-    stream_headers = dict(headers)
-    stream_headers.setdefault("Accept", "text/event-stream")
-    context = http_client.stream(
-        "POST", url, json=request, headers=stream_headers, timeout=timeout
-    )
-    try:
-        return context, context.__enter__()
-    except BaseException:
-        with suppress(Exception):
-            context.__exit__(None, None, None)
-        raise
+def _iter_sse_data(response: Any) -> Iterator[str]:
+    """Parse SSE framing, including multi-line data fields and final events."""
+    data_lines: list[str] = []
+    for raw_line in response.iter_lines():
+        line = _decode_line(raw_line).rstrip("\r")
+        if line == "":
+            if data_lines:
+                yield "\n".join(data_lines)
+                data_lines.clear()
+            continue
+        if line.startswith(":"):
+            continue  # SSE comment/keepalive
+        field, separator, value = line.partition(":")
+        if not separator:
+            value = ""
+        elif value.startswith(" "):
+            value = value[1:]
+        if field == "data":
+            data_lines.append(value)
+        # event/id/retry are not used by these provider adapters.
+    if data_lines:
+        yield "\n".join(data_lines)
 
 
-def _close_stream(context: AbstractContextManager) -> None:
-    with suppress(Exception):
-        context.__exit__(None, None, None)
+def _extract_content(value: Any) -> str | None:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        pieces = [
+            part.get("text", "")
+            for part in value
+            if isinstance(part, dict) and isinstance(part.get("text"), str)
+        ]
+        return "".join(pieces)
+    return None
 
 
-def _extract_openai_content(choice: dict[str, Any]) -> str | None:
-    delta = choice.get("delta")
-    if isinstance(delta, dict):
-        content = delta.get("content")
-        if isinstance(content, str):
-            return content
-        if isinstance(content, list):
-            return "".join(
-                part.get("text", "")
-                for part in content
-                if isinstance(part, dict) and isinstance(part.get("text"), str)
-            )
-
-    message = choice.get("message")
-    if isinstance(message, dict):
-        content = message.get("content")
-        if isinstance(content, str):
-            return content
-        if isinstance(content, list):
-            return "".join(
-                part.get("text", "")
-                for part in content
-                if isinstance(part, dict) and isinstance(part.get("text"), str)
-            )
-
-    text = choice.get("text")
-    return text if isinstance(text, str) else None
+def _map_finish_reason(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    normalized = value.lower()
+    return {
+        "stop": "stop",
+        "end_turn": "stop",
+        "stop_sequence": "stop",
+        "length": "length",
+        "max_tokens": "length",
+        "max_token": "length",
+        "content_filter": "content_filter",
+        "safety": "content_filter",
+        "tool_calls": "tool_calls",
+        "function_call": "tool_calls",
+    }.get(normalized, normalized)
 
 
 def _raise_sse_error(chunk: dict[str, Any], provider: str) -> None:
@@ -285,95 +296,159 @@ def _raise_sse_error(chunk: dict[str, Any], provider: str) -> None:
     raise StreamingProviderError(f"{provider} returned an SSE error{details}")
 
 
-def _iter_openai_text(response: Any) -> Iterator[str]:
-    for raw_line in response.iter_lines():
-        line = _decode_line(raw_line).strip()
-        if not line or not line.startswith("data:"):
-            continue
-
-        data = line[5:].strip()
+def _iter_openai_text(response: Any) -> Iterator[str | JaiStreamChunk]:
+    for data in _iter_sse_data(response):
         if data == "[DONE]":
             return
-
+        if not data:
+            yield ""
+            continue
         try:
             chunk = json.loads(data)
         except json.JSONDecodeError:
-            # OpenAI-compatible SSE streams should contain one JSON object per
-            # data event. Ignore malformed vendor heartbeats rather than killing
-            # an otherwise healthy response.
+            # Ignore malformed vendor keepalives, but don't treat arbitrary
+            # payload text as model output.
             continue
-
         if not isinstance(chunk, dict):
             continue
 
         _raise_sse_error(chunk, "OpenAI-compatible provider")
-
         choices = chunk.get("choices")
         if not isinstance(choices, list):
-            # Some providers send usage-only terminal events. There is no text
-            # for JanitorAI to display, so treat them as a heartbeat.
+            yield ""  # usage-only event
+            continue
+
+        if not choices:
             yield ""
             continue
 
-        content_found = False
         for choice in choices:
             if not isinstance(choice, dict):
                 continue
-            content = _extract_openai_content(choice)
-            if content is not None:
-                if content:
-                    content_found = True
-                    yield content
-                else:
-                    yield ""
+            delta = choice.get("delta")
+            if not isinstance(delta, dict):
+                delta = choice.get("message")
+            if not isinstance(delta, dict):
+                delta = {}
 
-        if not content_found and not choices:
-            yield ""
+            content = _extract_content(delta.get("content"))
+            reasoning_value = delta.get("reasoning")
+            if not isinstance(reasoning_value, str):
+                reasoning_value = delta.get("reasoning_content")
+            reasoning = reasoning_value if isinstance(reasoning_value, str) else None
+            reasoning_details = delta.get("reasoning_details")
+            tool_calls_value = delta.get("tool_calls")
+            tool_calls = tool_calls_value if isinstance(tool_calls_value, list) else None
+            finish_reason = _map_finish_reason(choice.get("finish_reason"))
+
+            if reasoning is not None or reasoning_details is not None or tool_calls or finish_reason:
+                yield JaiStreamChunk(
+                    content=content,
+                    reasoning=reasoning,
+                    reasoning_details=reasoning_details,
+                    tool_calls=tool_calls,
+                    finish_reason=finish_reason,
+                )
+            elif content is not None:
+                yield content
+            else:
+                yield ""
 
 
-def _iter_gemini_text(response: Any) -> Iterator[str]:
-    for raw_line in response.iter_lines():
-        line = _decode_line(raw_line).strip()
-        if not line or not line.startswith("data:"):
-            continue
-
-        data = line[5:].strip()
+def _iter_gemini_text(response: Any) -> Iterator[str | JaiStreamChunk]:
+    for data in _iter_sse_data(response):
         if data == "[DONE]":
             return
-
+        if not data:
+            yield ""
+            continue
         try:
             chunk = json.loads(data)
         except json.JSONDecodeError:
             continue
-
         if not isinstance(chunk, dict):
             continue
 
         _raise_sse_error(chunk, "Gemini-compatible provider")
-
-        content_found = False
         candidates = chunk.get("candidates", [])
-        if not isinstance(candidates, list):
-            candidates = []
+        if not isinstance(candidates, list) or not candidates:
+            yield ""
+            continue
+
         for candidate in candidates:
             if not isinstance(candidate, dict):
                 continue
-            content = candidate.get("content")
-            if not isinstance(content, dict):
-                continue
-            parts = content.get("parts", [])
+            content_obj = candidate.get("content")
+            parts = content_obj.get("parts", []) if isinstance(content_obj, dict) else []
             if not isinstance(parts, list):
-                continue
+                parts = []
+            visible: list[str] = []
+            thoughts: list[str] = []
+            tool_calls: list[dict[str, Any]] = []
             for part in parts:
-                if not isinstance(part, dict) or part.get("thought", False):
+                if not isinstance(part, dict):
                     continue
                 text = part.get("text")
-                if isinstance(text, str) and text:
-                    content_found = True
-                    yield text
+                if isinstance(text, str):
+                    (thoughts if part.get("thought", False) else visible).append(text)
+                function_call = part.get("functionCall")
+                if isinstance(function_call, dict) and isinstance(function_call.get("name"), str):
+                    import uuid
+                    import json as json_module
+                    tool_calls.append({
+                        "index": len(tool_calls),
+                        "id": f"call_{uuid.uuid4().hex[:24]}",
+                        "type": "function",
+                        "function": {
+                            "name": function_call["name"],
+                            "arguments": json_module.dumps(function_call.get("args", {}), ensure_ascii=False),
+                        },
+                    })
 
-        if not content_found:
-            yield ""
+            finish_reason = _map_finish_reason(candidate.get("finishReason"))
+            content_text = "".join(visible)
+            reasoning_text = "".join(thoughts)
+            if reasoning_text or tool_calls or finish_reason:
+                yield JaiStreamChunk(
+                    content=content_text or None,
+                    reasoning=reasoning_text or None,
+                    tool_calls=tool_calls or None,
+                    finish_reason=finish_reason,
+                )
+            elif content_text:
+                yield content_text
+            else:
+                yield ""
+
+
+def _open_context(
+    url: str,
+    *,
+    request: dict[str, Any],
+    headers: dict[str, str],
+    timeout: float,
+) -> tuple[Any, Any]:
+    """Open an HTTP streaming response and return its context + response."""
+    context = http_client.stream(
+        "POST", url, json=request, headers=headers, timeout=timeout
+    )
+    try:
+        response = context.__enter__()
+    except BaseException as exc:
+        context.__exit__(type(exc), exc, exc.__traceback__)
+        raise
+    return context, response
+
+
+def _close_stream(context: Any) -> None:
+    """Close an HTTP stream context without leaking cleanup errors."""
+    exit_method = getattr(context, "__exit__", None)
+    if callable(exit_method):
+        exit_method(None, None, None)
+        return
+    close_method = getattr(context, "close", None)
+    if callable(close_method):
+        close_method()
 
 
 def _managed_stream(
@@ -382,7 +457,7 @@ def _managed_stream(
     request: dict[str, Any],
     headers: dict[str, str],
     timeout: float,
-    parser: Callable[[Any], Iterator[str]],
+    parser: Callable[[Any], Iterator[Any]],
 ) -> _ManagedStream:
     return _ManagedStream(
         lambda: _open_context(
@@ -398,7 +473,7 @@ def openai_chat_completion(
     request: dict[str, Any],
     headers: dict[str, str],
     timeout: float,
-) -> dict[str, Any] | Iterator[str]:
+) -> dict[str, Any] | Iterator[Any]:
     """Send an OpenAI-compatible chat request."""
 
     if not request.get("stream"):
@@ -421,8 +496,8 @@ def gemini_sse_completion(
     request: dict[str, Any],
     headers: dict[str, str],
     timeout: float,
-) -> Iterator[str]:
-    """Stream text deltas from a Gemini-compatible SSE endpoint."""
+) -> Iterator[Any]:
+    """Stream content and thought deltas from a Gemini-compatible SSE endpoint."""
 
     return _managed_stream(
         url,

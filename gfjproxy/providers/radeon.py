@@ -11,7 +11,11 @@ from ..xuiduser import XUID
 from .openai_compat import (
     apply_openai_optional_params,
     extract_text_content,
+    get_reasoning_effort,
+    merge_extra_body,
     message_payloads,
+    radeon_message_payloads,
+    normalize_finish_reason,
 )
 
 RADEON_CHAT_COMPLETIONS_URL = (
@@ -65,9 +69,47 @@ def _extract_error(
                 )
 
     if message == "Error from AMD Radeon Cloud":
-        _log(user, f"{message}: {_redact_api_key(response.text, api_key)!r}")
+        _log(user, f"{message} (HTTP {response.status_code}; response body omitted)")
 
     return message, extras
+
+
+def _radeon_reasoning_params(model: str, settings: dict[str, Any] | None) -> dict[str, Any]:
+    """Normalize Janitor/OpenAI reasoning controls to Radeon Chat Completions."""
+    source = merge_extra_body(settings)
+    effort = get_reasoning_effort(source)
+    model_id = model.lower()
+
+    # These models use the vLLM template flag rather than verified reasoning tiers.
+    if any(marker in model_id for marker in ("gemma-4-31b-it", "minicpm-v-4.7")):
+        template = source.get("chat_template_kwargs")
+        result = dict(template) if isinstance(template, dict) else {}
+        if effort is not None:
+            result["enable_thinking"] = effort != "none"
+        return {"chat_template_kwargs": result} if result else {}
+
+    if effort is None:
+        return {}
+
+    full_tiers = {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
+    if "qwen3.8-27b" in model_id:
+        allowed = {"low", "medium", "xhigh"}
+    elif "glm-5.3-flash" in model_id:
+        allowed = {"low", "medium", "high"}
+    elif "hy4.1-flash" in model_id:
+        allowed = {"none", "medium", "high", "xhigh", "max"}
+    else:
+        allowed = full_tiers
+
+    aliases = {"off": "none", "extra_high": "xhigh"}
+    effort = aliases.get(effort, effort)
+    if effort not in allowed:
+        order = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+        desired = order.index(effort) if effort in order else order.index("medium")
+        lower = [level for level in order if level in allowed and order.index(level) <= desired]
+        effort = lower[-1] if lower else min(allowed, key=order.index)
+
+    return {"reasoning_effort": effort}
 
 
 def radeon_generate_content(
@@ -89,7 +131,7 @@ def radeon_generate_content(
     radeon_request = {
         "model": model,
         "stream": stream,
-        "messages": message_payloads(messages),
+        "messages": radeon_message_payloads(messages),
     }
 
     for key, value in (settings or {}).items():
@@ -102,12 +144,22 @@ def radeon_generate_content(
         elif key == "frequency_penalty":
             # Radeon Cloud documents frequency_penalty on /v1/chat/completions.
             radeon_request["frequency_penalty"] = value
+        elif key == "presence_penalty":
+            radeon_request["presence_penalty"] = value
         elif key == "repetition_penalty":
             # AMD Radeon Cloud does not document repetition_penalty.
             # Do not translate it to presence_penalty: they are not equivalent.
             continue
 
-    apply_openai_optional_params(radeon_request, settings)
+    apply_openai_optional_params(radeon_request, settings, provider="radeon")
+    # Radeon rejects Anthropic-style `thinking` and `reasoning.enabled`. Its
+    # supported control is reasoning_effort (or reasoning.effort); send only one.
+    radeon_request.pop("thinking", None)
+    radeon_request.pop("thinking_config", None)
+    radeon_request.pop("thinkingConfig", None)
+    radeon_request.pop("reasoning", None)
+    radeon_request.pop("reasoning_effort", None)
+    radeon_request.update(_radeon_reasoning_params(model, settings))
 
     headers = {
         "Authorization": f"Bearer {api_key.removeprefix('radeon/').strip()}",
@@ -139,24 +191,23 @@ def radeon_generate_content(
 
         return JaiResult(e.response.status_code, message, extras=extras)
     except ValueError as e:
-        _log(user, _redact_api_key(repr(e), api_key))
+        _log(user, f"AMD Radeon request failed: {type(e).__name__}")
         track_stats("radeon.failed.invalid_response")
         return JaiResult(502, "Invalid response from AMD Radeon Cloud.")
     except Exception as e:  # ruff: ignore[BLE001]
-        _log(user, _redact_api_key(repr(e), api_key))
+        _log(user, f"AMD Radeon request failed: {type(e).__name__}")
         track_stats("radeon.failed.exception")
         return JaiResult(502, "Unhandled exception from AMD Radeon Cloud.")
 
     if not isinstance(radeon_result, dict):
         _log(
             user,
-            "Unexpected AMD response: "
-            f"{_redact_api_key(repr(radeon_result), api_key)}",
+            "Unexpected AMD response shape; body omitted",
         )
         track_stats("radeon.failed.invalid_response")
         return JaiResult(502, "Invalid response from AMD Radeon Cloud.")
 
-    metadata = JaiResultMetadata()
+    metadata = JaiResultMetadata(api_key_valid=True)
     usage = radeon_result.get("usage")
     if isinstance(usage, dict):
         reasoning_tokens = usage.get("reasoning_tokens")
@@ -176,14 +227,17 @@ def radeon_generate_content(
     if not isinstance(choices, list):
         _log(
             user,
-            "Unexpected AMD response choices: "
-            f"{_redact_api_key(repr(choices), api_key)}",
+            "Unexpected AMD response choices shape; body omitted",
         )
         track_stats("radeon.failed.invalid_response")
         return JaiResult(
             502, "Invalid response from AMD Radeon Cloud.", metadata=metadata
         )
 
+    reasoning = None
+    reasoning_details = None
+    tool_calls = None
+    finish_reason = None
     if not choices:
         text = ""
     else:
@@ -192,18 +246,27 @@ def radeon_generate_content(
             text = ""
         else:
             message = first_choice.get("message")
+            finish_reason = normalize_finish_reason(first_choice.get("finish_reason"))
             if not isinstance(message, dict):
                 text = ""
             else:
                 text = extract_text_content(message.get("content"))
+                reasoning_value = message.get("reasoning")
+                if not isinstance(reasoning_value, str):
+                    reasoning_value = message.get("reasoning_content")
+                reasoning = reasoning_value if isinstance(reasoning_value, str) else None
+                reasoning_details = message.get("reasoning_details")
+                tool_calls_value = message.get("tool_calls")
+                tool_calls = tool_calls_value if isinstance(tool_calls_value, list) else None
 
-    if not text:
-        _log(
-            user,
-            f"No result text: {_redact_api_key(repr(radeon_result), api_key)}",
-        )
+    if not text and not tool_calls and not reasoning:
+        _log(user, "AMD Radeon returned no visible content, reasoning, or tool calls")
         track_stats("radeon.rejected")
         return JaiResult(502, "Response blocked/empty.", metadata=metadata)
 
     track_stats("radeon.succeeded")
-    return JaiResult(200, text, metadata=metadata)
+    return JaiResult(
+        200, text, metadata=metadata,
+        reasoning=reasoning, reasoning_details=reasoning_details,
+        finish_reason=finish_reason, tool_calls=tool_calls,
+    )

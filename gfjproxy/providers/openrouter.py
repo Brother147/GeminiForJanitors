@@ -7,12 +7,13 @@ from ..logging import xlog
 from ..models import JaiMessage, JaiResult, JaiResultMetadata, JaiResultTokenUsage
 from ..statistics import track_stats
 from ..streaming import openai_chat_completion
-from ..utils import safe_response_json
+from ..utils import redact_secret_text, safe_response_json
 from ..xuiduser import XUID
 from .openai_compat import (
     apply_openai_optional_params,
     extract_text_content,
     message_payloads,
+    normalize_finish_reason,
 )
 
 
@@ -85,11 +86,12 @@ def openrouter_generate_content(
                 message += f": {error_message}"
             if error_metadata := error.get("metadata"):
                 if isinstance(error_metadata, dict):
-                    extras = str(error_metadata.get("raw", ""))
+                    extras = "OpenRouter returned additional error metadata."
                 else:
-                    extras = str(error_metadata)
+                    extras = "OpenRouter returned additional error metadata."
         else:
-            xlog(user, f"{message}: {e.response.text!r}")
+            xlog(user, f"{message} (HTTP {e.response.status_code}; response body omitted)")
+            extras = "Upstream response details omitted."
 
         if e.response.is_client_error:
             track_stats("openrouter.failed.client")
@@ -98,9 +100,16 @@ def openrouter_generate_content(
         else:
             track_stats("openrouter.failed.unknown")
 
-        return JaiResult(e.response.status_code, message, extras=extras)
+        message = redact_secret_text(message, api_key)
+        extras = redact_secret_text(extras, api_key) if extras else ""
+        return JaiResult(
+            e.response.status_code,
+            message,
+            extras=extras,
+            metadata=JaiResultMetadata(api_key_valid=False if e.response.status_code == 401 else None),
+        )
     except Exception as e:  # ruff: ignore[BLE001]
-        xlog(user, repr(e))
+        xlog(user, f"OpenRouter request failed: {type(e).__name__}")
         track_stats("openrouter.failed.exception")
         return JaiResult(502, "Unhandled exception from OpenRouter.")
 
@@ -119,30 +128,45 @@ def openrouter_generate_content(
             message += f" ({error_code})"
         if error_message := error.get("message"):
             message += f": {error_message}"
-        xlog(user, f"Error despite successful status: {openrouter_result!r}")
+        xlog(user, "OpenRouter returned an error object with HTTP 2xx")
         track_stats("openrouter.failed.anomalous")
         return JaiResult(502, message)
 
+    reasoning = None
+    reasoning_details = None
+    tool_calls = None
+    finish_reason = None
     try:
-        text = extract_text_content(
-            openrouter_result["choices"][0]["message"].get("content")
-        )
+        choice = openrouter_result["choices"][0]
+        message = choice["message"]
+        text = extract_text_content(message.get("content"))
+        reasoning_value = message.get("reasoning")
+        reasoning = reasoning_value if isinstance(reasoning_value, str) else None
+        reasoning_details = message.get("reasoning_details")
+        calls = message.get("tool_calls")
+        tool_calls = calls if isinstance(calls, list) else None
+        finish_reason = normalize_finish_reason(choice.get("finish_reason"))
     except (KeyError, IndexError, TypeError):
         text = ""
 
-    metadata = JaiResultMetadata()
+    metadata = JaiResultMetadata(api_key_valid=True)
     if usage := openrouter_result.get("usage"):
         metadata.token_usage = JaiResultTokenUsage(
             prompt_tokens=usage.get("prompt_tokens"),
             completion_tokens=usage.get("completion_tokens"),
+            reasoning_tokens=(usage.get("completion_tokens_details") or {}).get("reasoning_tokens"),
             total_tokens=usage.get("total_tokens"),
         )
 
-    if not text:
+    if not text and not tool_calls and not reasoning:
         # Rejection?
-        xlog(user, f"No result text: {openrouter_result!r}")
+        xlog(user, "OpenRouter returned no visible text or tool call")
         track_stats("openrouter.rejected")
         return JaiResult(502, "Response blocked/empty.", metadata=metadata)
 
     track_stats("openrouter.succeeded")
-    return JaiResult(200, text, metadata=metadata)
+    return JaiResult(
+        200, text, metadata=metadata,
+        reasoning=reasoning, reasoning_details=reasoning_details,
+        finish_reason=finish_reason, tool_calls=tool_calls,
+    )

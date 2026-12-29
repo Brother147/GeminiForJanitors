@@ -16,3 +16,16 @@ def test_removed_commands_are_not_parsed():
 
 def test_strip_message():
     assert strip_message("  A\nB  ") == "A\nB"
+
+
+def test_fixturns_command_does_not_validate_an_unverified_api_key():
+    from gfjproxy.commands import COMMANDS
+    from gfjproxy.models import JaiRequest
+    from gfjproxy.utils import ResponseHelper
+    from gfjproxy.xuiduser import LocalUserStorage, UserSettings, XUID
+
+    user = UserSettings(LocalUserStorage(), XUID("arbitrary-key", "test-secret"))
+    COMMANDS["fixturns"]["func"]("on", user, JaiRequest(), ResponseHelper())
+
+    assert user.use_fixturns is True
+    assert user.valid is False

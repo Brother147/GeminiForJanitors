@@ -119,3 +119,109 @@ Final validation for the thinking-menu revision (November 24, 2026): Python `com
 - Fixed `astral-sh/setup-uv@v10`: this action intentionally publishes immutable full-version tags from v8 onward, not a floating major tag.
 - Pinned the verified v10.3.3 commit `68559e99cc807c1eb7e9238fd43a15bba460eec2`.
 - The workflow still installs uv `0.13.9` explicitly; only the action reference changed.
+
+# Full-codebase remediation (December 28, 2026)
+
+This section records the remediation applied after a broader security, correctness,
+reliability, and maintainability review. It complements the earlier streaming and
+Thinking notes above; it does not claim a live penetration test or provider E2E test.
+
+## Security and data protection
+
+- Verify Google-issued Gemini CLI ID tokens through Google's tokeninfo endpoint before
+  requesting Cloud Code project information or issuing a proxy key. Check issuer,
+  OAuth audience, subject, and expiry.
+- Encrypt persistent Gemini CLI credentials with Fernet/MultiFernet. Production
+  startup requires `GFJPROXY_KEYRING_ENCRYPTION_KEYS`. Multiple keys support controlled
+  key rotation.
+- HMAC-hash Keyring Redis key names instead of embedding proxy API keys in Redis key
+  names. Existing legacy Keyring entries are migrated lazily when accessed; legacy
+  project-ID cache strings and credential JSON are handled separately.
+- Expire user profiles and Keyring records. Keyring records default to 90 days and
+  can be removed with `POST /keyring/revoke`; Google-side token revocation is best-effort.
+- Require Redis, a persistent 32-byte-or-longer XUID secret, a configured HTTPS public
+  URL, and an encryption key in production.
+- Add shared Redis-backed IP/account rate limits and cross-worker capacity leases for
+  streams and Keyring operations. Limiter windows use Redis server time.
+- Validate Authorization before parsing proxy request JSON; enforce body, message,
+  model, token, API-key count, and field-size limits.
+- Disable the generic outbound test-proxy feature in production. In development it
+  remains opt-in and requires an exact HTTPS hostname allowlist and public DNS results.
+- Restrict CORS by default, add standard security headers, and protect detailed
+  diagnostics/statistics with an administrator bearer token.
+- Avoid logging raw upstream payloads and redact credentials from surfaced provider
+  errors. Keep provider exceptions diagnostic by type/status rather than body.
+
+## Request and provider correctness
+
+- Preserve system/developer/assistant prompt text without whitespace normalization.
+- Parse proxy commands only from user text at the beginning of a message; bound command
+  inputs and dice parameters.
+- Keep API-key validity tri-state so transient provider errors and non-authentication
+  failures do not mark a key invalid. Do not persist newly seen identities until a
+  provider confirms a successful interaction.
+- Preserve `reasoning`, `reasoning_details`, `tool_calls`, `finish_reason`, and token
+  usage in the common result model and response formatting.
+- Normalize OpenRouter and Radeon reasoning controls without forwarding conflicting
+  aliases or Radeon-incompatible `thinking` parameters. Preserve model-specific
+  `chat_template_kwargs` for supported Radeon models.
+- Correct Gemini system/developer role mapping, convert supported tool/function message
+  shapes, and retain thought parts separately from visible content. Gemini CLI now
+  considers all response parts instead of blindly taking the first.
+- Do not substitute internal reasoning for an absent user-visible answer.
+- Preserve provider finish reasons; reject `n != 1` rather than merging multiple
+  completions into a single response.
+- Retain zero-valued settings when explicitly supplied and bound `max_tokens`.
+- Unsupported multimodal parts are surfaced as explicit errors rather than silently
+  discarded. Remote image URLs are not fetched by the proxy.
+
+## Streaming, persistence, and operations
+
+- Improve SSE framing for multi-line data events, heartbeats, errors, and end markers.
+- Keep streaming content and reasoning separate. Keep upstream cleanup and user/stream
+  lock release on normal completion and client disconnect.
+- Mark streamed requests successful only after successful completion; isolate statistics
+  failures from the user's generation response.
+- Ensure Redis lock release and bandwidth monitoring cleanup run through `finally`.
+- Separate liveness, readiness, and private diagnostics routes.
+- Run Docker as a non-root user, use a bounded healthcheck, reduce default Gunicorn
+  worker count, and separate Cloudflared convenience startup from production workers.
+- Run CI on both pushes and pull requests; enable Dependabot for Python, Docker, and
+  GitHub Actions updates.
+
+## Known limitations and rollout requirements
+
+- `uv.lock` could not be regenerated in this network-restricted environment. The
+  `pyproject.toml` now declares `cryptography`, and Docker/Render/CI refresh the lock
+  with `uv lock --upgrade-package cryptography` before installing. A clean local
+  `uv sync --locked` requires regenerating and committing `uv.lock` with registry access.
+- Existing plaintext legacy Keyring records are not all migrated in a bulk operation.
+  Each is migrated the first time it is accessed. Unused old records can remain until
+  their previous Redis expiration or manual cleanup. Back up Redis before rollout.
+- Full tool execution / tool-result round trips are not implemented. Tool-call fields
+  are preserved, but actual tool dispatch depends on provider and JanitorAI support.
+- Whether JanitorAI renders separate `reasoning` / `reasoning_details` for a custom
+  proxy must be confirmed against its live frontend. The proxy keeps these fields
+  separate and does not inject them into ordinary answer text.
+- The optional test-proxy DNS check is still subject to DNS rebinding between validation
+  and connection. It is disabled in production; do not enable it on an untrusted shared
+  development host.
+- The statistics page is now private and requires a bearer token, so ordinary browser
+  navigation without an authorization-capable client will not display it.
+- CI action references are not all pinned to immutable commit SHAs; pinning the
+  remaining third-party actions is a separate supply-chain hardening task.
+- No live provider credentials, production Redis, real JanitorAI frontend, load test,
+  or external penetration test were available in this environment.
+
+## Validation performed for this revision
+
+- `python -m compileall -q gfjproxy tests` passed.
+- AST parsing passed for 58 Python source/test files.
+- YAML parsing passed for `render.yaml`, both GitHub workflow files, and Dependabot config.
+- `tests/test_keyring_crypto.py`: 3 passed.
+- Full pytest collection could not run because Flask, Redis, HTTPX2, Flask-CORS, and
+  pytest-mock are not installed in the execution environment; package-index DNS
+  resolution failed when trying to resolve/install them.
+- `uv lock --check` and lock refresh could not complete because PyPI DNS resolution
+  failed. This is why the lockfile remains to be regenerated before a strict local
+  `uv sync --locked`.
