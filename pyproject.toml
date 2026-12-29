@@ -12,6 +12,7 @@ dependencies = [
     "flask-cors>=6.0.5",
     "gevent>=26.7.0; sys_platform != 'android'",
     "gunicorn>=27.0.1; sys_platform != 'android'",
+    "packaging>=26.2; sys_platform != 'android'",
     "httpx2[brotli,http2]>=2.16.2",
     "redis>=8.0.1",
 ]

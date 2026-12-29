@@ -212,6 +212,7 @@ dependencies = [
     { name = "gevent", marker = "sys_platform != 'android'" },
     { name = "gunicorn", marker = "sys_platform != 'android'" },
     { name = "httpx2", extra = ["brotli", "http2"] },
+    { name = "packaging", marker = "sys_platform != 'android'" },
     { name = "redis" },
 ]
 
@@ -236,6 +237,7 @@ requires-dist = [
     { name = "gevent", marker = "sys_platform != 'android'", specifier = ">=26.7.0" },
     { name = "gunicorn", marker = "sys_platform != 'android'", specifier = ">=27.0.1" },
     { name = "httpx2", extras = ["brotli", "http2"], specifier = ">=2.16.2" },
+    { name = "packaging", marker = "sys_platform != 'android'", specifier = ">=26.2" },
     { name = "psutil", marker = "extra == 'memory'", specifier = ">=7.2.2" },
     { name = "redis", specifier = ">=8.0.1" },
 ]
