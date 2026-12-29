@@ -412,6 +412,15 @@ def parse_message(message: str) -> tuple[list[Command], str]:
     commands: list[Command] = []
     remaining = message
 
+    # Older prompt configurations may still append the removed //context and
+    # //status controls after other legacy slash commands. Drop that obsolete
+    # suffix, but only when the message itself starts as a command sequence;
+    # ordinary prose, URLs, and code containing these tokens remain untouched.
+    if remaining.lstrip().startswith("//"):
+        removed_marker = re.search(r"//(?:context|status)\b", remaining, re.IGNORECASE)
+        if removed_marker is not None:
+            remaining = remaining[: removed_marker.start()].rstrip()
+
     while True:
         marker = re.match(r"^\s*//([A-Za-z_][A-Za-z0-9_]*)\b", remaining)
         if marker is None:

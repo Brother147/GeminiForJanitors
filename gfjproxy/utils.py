@@ -364,7 +364,7 @@ class ResponseHelper:
                 response=[
                     json.dumps(
                         {"choices": [{"index": 0, "message": message_payload, "finish_reason": finish_reason}]},
-                        ensure_ascii=False,
+                        ensure_ascii=True,
                     )
                 ],
                 status=200,

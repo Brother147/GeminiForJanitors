@@ -231,3 +231,33 @@ Thinking notes above; it does not claim a live penetration test or provider E2E 
 - `uv lock --check` and lock refresh could not complete because PyPI DNS resolution
   failed. This is why the lockfile remains to be regenerated before a strict local
   `uv sync --locked`.
+
+## Regression report follow-up (2026-12-29)
+
+A CI run collected 233 tests and reported 34 failures (199 passed). The failures
+were traced to a small set of regressions/test-environment mismatches and have
+been addressed in this source revision:
+
+- Added an isolated test-only Fernet key in `tests/conftest.py`; production still
+  requires an operator-managed `GFJPROXY_KEYRING_ENCRYPTION_KEYS` value.
+- Generation settings now forward non-default values from programmatically
+  constructed `JaiRequest` instances while preserving explicit-zero handling
+  through `provided_fields` for parsed JanitorAI requests.
+- The request-size guard now tolerates Flask test contexts where no
+  `MAX_CONTENT_LENGTH` is configured; production app instances still configure
+  the global limit.
+- Legacy `//context` / `//status` suffixes are stripped only from leading
+  slash-command sequences; obsolete commands are not re-enabled.
+- The SSE parser accepts line-oriented providers that omit blank event
+  separators when each data line is already a complete JSON event, while
+  retaining standard multi-line SSE data handling.
+- Gemini thought streaming tests now assert the separate `reasoning` channel
+  rather than expecting thoughts to be discarded.
+- Non-stream JSON responses preserve escaped U+200B proxy markers for backwards
+  compatibility with the existing response format tests.
+
+The uploaded CI report's 34 failures have been mapped to these causes. This
+container does not have the project's runtime/test dependencies cached and
+network package installation is unavailable, so a fresh full pytest/Ruff run
+could not be performed here. Run `uv run ruff check` and `uv run pytest` in the
+project environment after unpacking this revision.

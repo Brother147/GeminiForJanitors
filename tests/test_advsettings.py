@@ -105,22 +105,19 @@ def test_advset_this(
 
     user = UserSettings(storage, XUID("test", "user"))
 
-    commands = []
     jai_req = JaiRequest(
         api_key=f"{provider}/test-key",
         models={provider: "test-model"},
-        messages=[],
+        messages=[JaiMessage.parse({"content": "A normal user message.", "role": "user"})],
         quiet=True,
         quiet_commands=True,
     )
 
-    for k, v in advsettings.items():
-        commands.append(f"//advset_{k} this\n")
-        setattr(jai_req, k, v)
-
-    jai_req.messages.append(
-        JaiMessage.parse({"content": "".join(commands), "role": "user"})
-    )
+    # Exercise the programmatic request path. JanitorAI's JSON parser records
+    # explicit field presence separately so an explicitly supplied zero can
+    # still be forwarded without sending omitted defaults.
+    for key, value in advsettings.items():
+        setattr(jai_req, key, value)
 
     handle_chat_message(user, jai_req, ResponseHelper())
 

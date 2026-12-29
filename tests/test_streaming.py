@@ -4,6 +4,7 @@ import httpx2
 import pytest
 from flask import Flask
 
+from gfjproxy.models import JaiStreamChunk
 from gfjproxy.streaming import (
     StreamingProviderError,
     StreamingTimeoutError,
@@ -91,7 +92,7 @@ def test_stream_reads_error_body_before_reraising_status_error(mocker):
     context.__exit__.assert_called_once()
 
 
-def test_gemini_stream_skips_thoughts_and_keeps_heartbeat(mocker):
+def test_gemini_stream_preserves_thoughts_as_reasoning(mocker):
     _, context = _stream_context(
         mocker,
         [
@@ -107,7 +108,9 @@ def test_gemini_stream_skips_thoughts_and_keeps_heartbeat(mocker):
         timeout=123,
     )
 
-    assert next(stream) == ""
+    thought_chunk = next(stream)
+    assert isinstance(thought_chunk, JaiStreamChunk)
+    assert thought_chunk.reasoning == "hidden"
     assert next(stream) == "visible"
     stream.close()
     context.__exit__.assert_called_once()

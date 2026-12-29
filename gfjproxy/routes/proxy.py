@@ -73,7 +73,12 @@ def handle():
             f"Invalid API key list. Use between 1 and {MAX_API_KEYS} keys.", 400
         )
 
-    if request.content_length is not None and request.content_length > request.max_content_length:
+    max_content_length = request.max_content_length
+    if (
+        max_content_length is not None
+        and request.content_length is not None
+        and request.content_length > max_content_length
+    ):
         return ResponseHelper().build_error("Request body is too large.", 413)
 
     request_json = request.get_json(silent=True)

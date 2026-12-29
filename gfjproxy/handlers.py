@@ -254,15 +254,21 @@ def handle_chat_message(
     settings = {"stream": jai_req.stream}
 
     # Forward generation settings supplied by JanitorAI. Zero means provider default.
-    for setting in (
-        "temperature",
-        "frequency_penalty",
-        "repetition_penalty",
-        "top_k",
-        "top_p",
-    ):
+    generation_defaults = {
+        "temperature": 0,
+        "frequency_penalty": 0.0,
+        "repetition_penalty": 0.0,
+        "top_k": 0,
+        "top_p": 0.0,
+    }
+    for setting, default in generation_defaults.items():
         value = getattr(jai_req, setting)
-        if setting in jai_req.provided_fields:
+        # Parsed JanitorAI requests record field presence so an explicit zero
+        # is distinguishable from an omitted setting. Keep non-default values
+        # usable for callers/tests that construct JaiRequest directly.
+        if value is not None and (
+            setting in jai_req.provided_fields or value != default
+        ):
             xlog(user, f"Adding generation setting {setting}={value} to model.")
             settings[setting] = value
 

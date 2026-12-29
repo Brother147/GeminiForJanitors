@@ -246,6 +246,23 @@ def _iter_sse_data(response: Any) -> Iterator[str]:
         elif value.startswith(" "):
             value = value[1:]
         if field == "data":
+            # Standards-compliant SSE terminates each event with a blank line.
+            # Some providers/compatibility shims omit that separator and emit
+            # one complete JSON object per data line. If the buffered payload is
+            # already a complete JSON value, flush it before accepting the next
+            # data field. Incomplete multi-line JSON remains combined per SSE.
+            if data_lines:
+                buffered = "\n".join(data_lines)
+                complete_event = buffered == "[DONE]"
+                if not complete_event:
+                    try:
+                        json.loads(buffered)
+                        complete_event = True
+                    except json.JSONDecodeError:
+                        pass
+                if complete_event:
+                    yield buffered
+                    data_lines.clear()
             data_lines.append(value)
         # event/id/retry are not used by these provider adapters.
     if data_lines:
