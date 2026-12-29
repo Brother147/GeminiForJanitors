@@ -1,7 +1,7 @@
 import pytest
 from cryptography.fernet import Fernet, MultiFernet
 
-import gfjproxy.keyring_crypto as keyring_crypto
+from gfjproxy import keyring_crypto
 
 
 def test_keyring_values_are_authenticated_and_round_trip(monkeypatch):

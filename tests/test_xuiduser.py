@@ -286,7 +286,8 @@ def test_keyring_redis_key_name_does_not_contain_proxy_api_key():
 
 def test_legacy_keyring_entry_is_migrated_to_encrypted_hashed_key(monkeypatch):
     from cryptography.fernet import Fernet, MultiFernet
-    import gfjproxy.keyring_crypto as keyring_crypto
+
+    from gfjproxy import keyring_crypto
 
     class FakeRedis:
         def __init__(self, initial):
@@ -328,7 +329,8 @@ def test_legacy_keyring_entry_is_migrated_to_encrypted_hashed_key(monkeypatch):
 
 def test_legacy_project_cache_migrates_as_plain_value_then_encrypts(monkeypatch):
     from cryptography.fernet import Fernet, MultiFernet
-    import gfjproxy.keyring_crypto as keyring_crypto
+
+    from gfjproxy import keyring_crypto
 
     class FakeRedis:
         def __init__(self, initial):

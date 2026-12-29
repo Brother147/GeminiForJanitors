@@ -1,16 +1,19 @@
 from flask import Blueprint, request
 
 from .._globals import (
-    MAX_API_KEYS, PROXY_RATE_LIMIT, PROXY_RATE_WINDOW,
-    PROXY_USER_RATE_LIMIT, PROXY_USER_RATE_WINDOW,
+    MAX_API_KEYS,
+    PROXY_RATE_LIMIT,
+    PROXY_RATE_WINDOW,
+    PROXY_USER_RATE_LIMIT,
+    PROXY_USER_RATE_WINDOW,
 )
 from ..cooldown import get_cooldown
 from ..handlers import handle_chat_message, handle_proxy_test
 from ..logging import xlog, xlogtime
 from ..models import JaiRequest
 from ..request_limits import allow_request
-from ..stream_capacity import acquire_stream_slot
 from ..storage import storage
+from ..stream_capacity import acquire_stream_slot
 from ..utils import ResponseHelper, comma_split, is_proxy_test
 from ..xuid_secret import xuid_secret
 from ..xuiduser import XUID, UserSettings

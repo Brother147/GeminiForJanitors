@@ -407,13 +407,13 @@ def gemini_parts(content: Any) -> list[dict[str, Any]]:
     if content is None:
         return []
     if not isinstance(content, list):
-        raise ValueError("Gemini accepts text or an array of supported content parts.")
+        raise TypeError("Gemini accepts text or an array of supported content parts.")
 
     parts: list[dict[str, Any]] = []
     allowed_image_mimes = {"image/png", "image/jpeg", "image/webp", "image/gif"}
     for index, item in enumerate(content):
         if not isinstance(item, dict):
-            raise ValueError(f"Unsupported Gemini content part at index {index}.")
+            raise TypeError(f"Unsupported Gemini content part at index {index}.")
         item_type = item.get("type")
         if item_type == "text":
             text = item.get("text")

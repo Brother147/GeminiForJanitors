@@ -329,7 +329,7 @@ class RedisUserStorage(UserStorage):
         elif isinstance(legacy_data, str):
             legacy_text = legacy_data
         else:
-            raise ValueError("Unsupported legacy Keyring entry type")
+            raise TypeError("Unsupported legacy Keyring entry type")
         if legacy_text.startswith("enc:v1:"):
             legacy_text = decrypt_keyring_value(legacy_text)
         # Credential entries are JSON objects. The separate project-ID cache

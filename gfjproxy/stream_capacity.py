@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from contextlib import suppress
 from secrets import token_hex
 from threading import BoundedSemaphore, Lock
-from typing import Callable
-from contextlib import suppress
 
 from ._globals import MAX_ACTIVE_STREAMS, PROCESS_TIMEOUT
 from .storage import get_redis_client

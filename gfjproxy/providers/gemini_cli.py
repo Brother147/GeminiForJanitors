@@ -1,7 +1,7 @@
 import json
-from hashlib import sha256
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from hashlib import sha256
 from math import isfinite
 from typing import Any, Self
 from uuid import uuid4
@@ -18,11 +18,10 @@ from ..streaming import gemini_sse_completion
 from ..utils import base64url_decode, safe_response_json, utcfromtimestamp, utcnow
 from ..xuiduser import XUID
 from .openai_compat import (
-    gemini_parts,
     gemini_conversation,
-    gemini_tool_config,
-    gemini_thinking_config,
     gemini_function_calls_to_openai,
+    gemini_thinking_config,
+    gemini_tool_config,
     merge_extra_body,
     normalize_finish_reason,
 )

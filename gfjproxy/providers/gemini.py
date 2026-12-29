@@ -12,9 +12,9 @@ from ..utils import safe_response_json
 from ..xuiduser import XUID
 from .openai_compat import (
     gemini_conversation,
-    gemini_tool_config,
-    gemini_thinking_config,
     gemini_function_calls_to_openai,
+    gemini_thinking_config,
+    gemini_tool_config,
     merge_extra_body,
     normalize_finish_reason,
 )

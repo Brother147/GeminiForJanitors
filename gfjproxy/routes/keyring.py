@@ -2,13 +2,19 @@ import json
 from datetime import UTC, datetime
 from hmac import digest
 
-from flask import Blueprint, redirect, render_template, request
 import httpx2
+from flask import Blueprint, redirect, render_template, request
 
 from .._globals import (
-    MAX_ACTIVE_KEYRING, KEYRING_MAX_REQUEST_BYTES, KEYRING_RATE_LIMIT,
-    KEYRING_RATE_WINDOW, PROCESS_TIMEOUT, PROXY_NAME, PROXY_URL,
+    KEYRING_MAX_REQUEST_BYTES,
+    KEYRING_RATE_LIMIT,
+    KEYRING_RATE_WINDOW,
+    MAX_ACTIVE_KEYRING,
+    PROCESS_TIMEOUT,
+    PROXY_NAME,
+    PROXY_URL,
 )
+from ..http_client import http_client
 from ..logging import xlog, xlogtime
 from ..models import JaiMessage
 from ..providers.gemini_cli import (
@@ -18,10 +24,9 @@ from ..providers.gemini_cli import (
     gemini_cli_load_project_id,
     gemini_cli_refresh_credentials,
 )
-from ..http_client import http_client
 from ..request_limits import allow_request
-from ..stream_capacity import acquire_capacity_slot
 from ..storage import storage
+from ..stream_capacity import acquire_capacity_slot
 from ..utils import base64url_encode
 from ..xuid_secret import xuid_secret
 from ..xuiduser import XUID
@@ -107,7 +112,7 @@ def _verified_google_subject(id_token: str) -> str:
     response.raise_for_status()
     claims = response.json()
     if not isinstance(claims, dict):
-        raise ValueError("Invalid Google ID token response")
+        raise TypeError("Invalid Google ID token response")
 
     issuer = claims.get("iss")
     if issuer not in {"accounts.google.com", "https://accounts.google.com"}:

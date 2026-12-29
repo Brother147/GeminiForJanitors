@@ -14,8 +14,8 @@ from .openai_compat import (
     deepseek_reasoning_params,
     extract_openai_choice,
     extract_openai_usage,
-    normalize_finish_reason,
     message_payloads,
+    normalize_finish_reason,
 )
 
 

@@ -22,7 +22,7 @@ def test_fixturns_command_does_not_validate_an_unverified_api_key():
     from gfjproxy.commands import COMMANDS
     from gfjproxy.models import JaiRequest
     from gfjproxy.utils import ResponseHelper
-    from gfjproxy.xuiduser import LocalUserStorage, UserSettings, XUID
+    from gfjproxy.xuiduser import XUID, LocalUserStorage, UserSettings
 
     user = UserSettings(LocalUserStorage(), XUID("arbitrary-key", "test-secret"))
     COMMANDS["fixturns"]["func"]("on", user, JaiRequest(), ResponseHelper())

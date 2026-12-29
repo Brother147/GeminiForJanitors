@@ -215,10 +215,16 @@ Thinking notes above; it does not claim a live penetration test or provider E2E 
 
 ## Validation performed for this revision
 
-- `python -m compileall -q gfjproxy tests` passed.
-- AST parsing passed for 58 Python source/test files.
+- `python -m compileall -q gfjproxy tests` passed after the Ruff-report fixes.
+- AST parsing passed for 60 Python source/test files.
+- TOML parsing passed for `pyproject.toml`.
 - YAML parsing passed for `render.yaml`, both GitHub workflow files, and Dependabot config.
 - `tests/test_keyring_crypto.py`: 3 passed.
+- The supplied Ruff report was addressed: the missing `PROXY_URL` import was added,
+  all listed import-order findings were corrected, unused imports were removed,
+  invalid-type exceptions were changed to `TypeError`, and local streaming imports
+  were moved to module scope. Ruff itself could not be rerun because it is not
+  installed and package-index DNS resolution failed in this environment.
 - Full pytest collection could not run because Flask, Redis, HTTPX2, Flask-CORS, and
   pytest-mock are not installed in the execution environment; package-index DNS
   resolution failed when trying to resolve/install them.

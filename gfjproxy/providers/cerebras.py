@@ -13,8 +13,8 @@ from .openai_compat import (
     apply_openai_optional_params,
     extract_openai_choice,
     extract_openai_usage,
-    normalize_finish_reason,
     message_payloads,
+    normalize_finish_reason,
 )
 
 

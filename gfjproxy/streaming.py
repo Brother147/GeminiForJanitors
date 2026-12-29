@@ -2,6 +2,7 @@
 
 import json
 import threading
+import uuid
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, suppress
 from queue import Empty, Full, Queue
@@ -9,8 +10,8 @@ from typing import Any
 
 import httpx2
 
-from .models import JaiStreamChunk
 from .http_client import http_client
+from .models import JaiStreamChunk
 
 STREAM_HEARTBEAT_INTERVAL = 10.0
 _QUEUE_END = object()
@@ -393,15 +394,13 @@ def _iter_gemini_text(response: Any) -> Iterator[str | JaiStreamChunk]:
                     (thoughts if part.get("thought", False) else visible).append(text)
                 function_call = part.get("functionCall")
                 if isinstance(function_call, dict) and isinstance(function_call.get("name"), str):
-                    import uuid
-                    import json as json_module
                     tool_calls.append({
                         "index": len(tool_calls),
                         "id": f"call_{uuid.uuid4().hex[:24]}",
                         "type": "function",
                         "function": {
                             "name": function_call["name"],
-                            "arguments": json_module.dumps(function_call.get("args", {}), ensure_ascii=False),
+                            "arguments": json.dumps(function_call.get("args", {}), ensure_ascii=False),
                         },
                     })
 

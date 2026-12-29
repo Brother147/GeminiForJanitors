@@ -13,9 +13,8 @@ from .openai_compat import (
     extract_text_content,
     get_reasoning_effort,
     merge_extra_body,
-    message_payloads,
-    radeon_message_payloads,
     normalize_finish_reason,
+    radeon_message_payloads,
 )
 
 RADEON_CHAT_COMPLETIONS_URL = (

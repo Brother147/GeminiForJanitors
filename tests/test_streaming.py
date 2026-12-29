@@ -7,8 +7,8 @@ from flask import Flask
 from gfjproxy.streaming import (
     StreamingProviderError,
     StreamingTimeoutError,
-    _ManagedStream,
     _iter_openai_text,
+    _ManagedStream,
     gemini_sse_completion,
     openai_chat_completion,
 )
@@ -425,6 +425,7 @@ def test_openai_stream_keeps_reasoning_and_content_separate(mocker):
 
 def test_response_helper_stream_serializes_reasoning_as_separate_delta():
     from flask import Flask
+
     from gfjproxy.models import JaiStreamChunk
 
     app = Flask(__name__)
